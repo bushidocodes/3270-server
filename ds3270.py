@@ -1,10 +1,11 @@
 """Pure 3270 data-stream codec primitives.
 
-The leaf module of the stack: the order constants, coded-address packing,
-field-attribute and WCC encoding, and EBCDIC text conversion shared by the
-render model (:mod:`screen`), the DTL front-end (:mod:`dtl`), and the protocol
-layer (:mod:`server`). It imports nothing from any of them, so the render/codec
-core is importable and testable with no sockets.
+The leaf module of the stack: the order constants, coded-address packing and
+unpacking, the inbound AID-reply parser, field-attribute and WCC encoding, and
+EBCDIC text conversion shared by the render model (:mod:`screen`), the DTL
+front-end (:mod:`dtl`), and the protocol layer (:mod:`server`). It imports
+nothing from any of them, so the render/codec core is importable and testable
+with no sockets.
 """
 
 import threading
@@ -121,6 +122,18 @@ def encode_pack_addr(row: int, col: int, cols=80) -> bytes:
     return bytes([hi, lo])
 
 
+def decode_buffer_addr(hi: int, lo: int) -> int:
+    """Decode an inbound 2-byte 3270 buffer address, honouring both forms
+    (GA23-0059): top two bits of the first byte 01/11 mean a 12-bit *coded*
+    address (6 bits per byte); 00 means a 14-bit *binary* address, which a
+    terminal with more than 4096 cells (e.g. x3270 -oversize) legitimately
+    sends for positions beyond coded range (#348). The inverse of
+    :func:`encode_pack_addr` for every address that function can emit."""
+    if hi & 0xC0:
+        return ((hi & 0x3F) << 6) | (lo & 0x3F)
+    return ((hi & 0x3F) << 8) | lo
+
+
 def write_control_character(
     reset_mdts: bool = True,
     sound_alarm: bool = False,
@@ -193,6 +206,10 @@ EOR = 0xEF
 SBA = 0x11
 SF = 0x1D
 IC = 0x13
+# Set Attribute: one character-attribute type/value pair. Shared by the outbound
+# render (screen) and the inbound reply parser below, so the order byte is
+# defined once (#375).
+SA = 0x28
 
 
 # AID (attention identifier) byte -> key name. Pure codec vocabulary: the first
@@ -236,3 +253,66 @@ _AID_CODES = {
 
 def aid_to_string(aid: int):
     return _AID_CODES.get(aid, f"Unknown AID {hex(aid)}")
+
+
+def parse_3270_reply(buffer):
+    """Decode one inbound 3270 AID reply into ``(aid, {addr: text}, cursor,
+    {addr: [(attr_type, attr_value), …]})``.
+
+    Byte 0 is the AID. A normal (non short-read) reply then carries the 12-bit
+    cursor address, followed by SBA-addressed modified fields; short reads
+    (CLEAR/PA) and synthetic test payloads start straight into an SBA/SF order.
+
+    Every SBA-addressed field is recorded, including one whose text strips to
+    ``""``: only MDT-set fields ride in the reply, so an empty entry means the
+    user *cleared* that field (#346) — distinct from an untouched field, which
+    is absent from the dict altogether.
+
+    Under Extended-Field / Character reply mode (#112) each modified field's data
+    is preceded (Character mode: also interleaved) by its extended attributes as
+    ``SA`` orders (``0x28 <type> <value>``). Those triples are consumed as
+    attributes — recorded per field in the fourth element — rather than being
+    mistaken for field text; in the default Field mode none are present, so the
+    text is read exactly as before.
+    """
+    aid = buffer[0]
+    # Log only the AID (not the raw bytes) to avoid leaking password data in logs
+    print(f"RX: {len(buffer)} bytes, AID: {aid_to_string(aid)}")
+
+    cursor = None
+    if len(buffer) >= 3 and buffer[1] not in (SBA, SF):
+        cursor = decode_buffer_addr(buffer[1], buffer[2])
+
+    results = {}
+    field_attrs = {}
+    i = 1
+    while i < len(buffer):
+        if buffer[i] == SBA and i + 2 < len(buffer):
+            addr_hi, addr_lo = buffer[i + 1], buffer[i + 2]
+            addr = decode_buffer_addr(addr_hi, addr_lo)
+            i += 3
+            field_bytes = bytearray()
+            attrs = []
+            while i < len(buffer) and buffer[i] not in (SBA, SF):
+                if buffer[i] == SA and i + 2 < len(buffer):
+                    # Extended-Field / Character reply mode: the field's (or a
+                    # character's) extended attribute, as an SA type/value pair.
+                    attrs.append((buffer[i + 1], buffer[i + 2]))
+                    i += 3
+                else:
+                    field_bytes.append(buffer[i])
+                    i += 1
+            # Record the field even when it stripped to "" (#346): a field is
+            # only in a Read Modified reply because its MDT is set, so a blank
+            # one means the user *cleared* it (Erase EOF suppresses the nulls
+            # entirely — just SBA + address arrives). Dropping it made a cleared
+            # value indistinguishable from an untouched field, so consumers that
+            # fall back to the rendered default (Screen.read_table_rows) would
+            # resurrect the old value and a cleared cell could never stay blank.
+            results[addr] = from_ebcdic(field_bytes).strip()
+            if attrs:
+                field_attrs[addr] = attrs
+        else:
+            i += 1
+
+    return aid, results, cursor, field_attrs

@@ -6,14 +6,17 @@ fields, each ``[len][len] <sfid> <parameters…>`` with a self-counting 2-byte
 big-endian length. :func:`wsf` is that framing, written once; each builder is a
 one-liner naming just its SFID and parameter bytes.
 
-Like :mod:`ds3270` and :mod:`goca`, this is a dependency-free leaf module: the
-builders produce **logical** bytes — the caller IAC-escapes them (the Query's
-partition byte is a literal 0xFF) and IAC-EOR-terminates the record, exactly as
+Like :mod:`goca`, this module stays off the protocol and render layers (the
+shared Set Attribute order comes from :mod:`ds3270`). The builders produce
+**logical** bytes — the caller IAC-escapes them (the Query's partition byte is
+a literal 0xFF) and IAC-EOR-terminates the record, exactly as
 :func:`server.query_terminal` and :func:`server.request_reply_mode` do. The
 session-level gates (which terminals these may be sent to) stay in
 :mod:`server`, where the Query Reply capabilities live. All names are
 re-exported from :mod:`server`, so existing call sites and tests work unchanged.
 """
+
+from ds3270 import SA as SA_ORDER
 
 WSF = 0xF3                  # Write Structured Field command (outbound)
 
@@ -70,7 +73,7 @@ SF_SET_REPLY_MODE = 0x09
 RM_FIELD = 0x00             # modified fields, text only (the default)
 RM_EXTENDED_FIELD = 0x01    # each field preceded by its extended attributes
 RM_CHARACTER = 0x02         # as Extended Field, plus per-character SA changes
-SA_ORDER = 0x28             # Set Attribute order — how those attributes ride inbound
+# SA_ORDER (ds3270.SA) is the Set Attribute order those attributes ride in on.
 
 
 def set_reply_mode(mode: int, attrs=()) -> bytes:
