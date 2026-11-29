@@ -19,6 +19,7 @@ from enum import Enum
 from typing import List, Optional, Dict, Tuple
 
 from ds3270 import (
+    MAX_ADDRESSABLE_CELLS,
     DisplayIntensity,
     FieldType,
     IAC,
@@ -1031,6 +1032,10 @@ class Screen:
     # via ERASE/WRITE ALTERNATE, sizing buffer addresses by ``width``. Left False
     # for the default 24x80 space, where the panels are byte-for-byte unchanged.
     alternate: bool = False
+    # <panel WIDTH=FIT> / <DEPTH=FIT>. A FIT axis stays at the default until
+    # :func:`place_on_canvas` fills it from the terminal's addressable canvas.
+    fit_width: bool = False
+    fit_depth: bool = False
     erase: bool = True
     reset_mdts: bool = True
     keyboard_restore: bool = True
@@ -1623,3 +1628,37 @@ class Screen:
             if not value.strip():
                 errors.append((f.row_index, f.name, f.msg))
         return errors
+
+
+def place_on_canvas(screen: "Screen", rows: int, cols: int) -> "Screen":
+    """Size ``screen`` onto an addressable canvas and select the alternate space.
+
+    ``rows`` and ``cols`` are the terminal's addressable geometry
+    (:func:`effects.addressable_canvas`): the Query usable area when it fits
+    in 12-bit addressing, otherwise the type-string size. A product past
+    :data:`MAX_ADDRESSABLE_CELLS` is refused and the screen is left as parsed,
+    so a render cannot raise or encode a raw ``0xFF`` address (#348, #409).
+
+    WIDTH=FIT / DEPTH=FIT take the canvas on that axis. An explicit WIDTH or
+    DEPTH is kept when it fits in the canvas; an axis past it becomes the
+    canvas size. The result uses Erase/Write Alternate when it is larger than
+    the 24x80 default. A panel that did not say FIT, is still 24x80, and was
+    not already alternate is unchanged, so bundled ISPF panels stay on
+    Erase/Write unless a caller opts them in.
+    """
+    if rows < 1 or cols < 1 or rows * cols > MAX_ADDRESSABLE_CELLS:
+        return screen
+    if screen.fit_width:
+        screen.width = cols
+    if screen.fit_depth:
+        screen.depth = rows
+    if screen.width > cols or screen.width < 1:
+        screen.width = cols
+    if screen.depth > rows or screen.depth < 1:
+        screen.depth = rows
+    if screen.width * screen.depth > MAX_ADDRESSABLE_CELLS:
+        screen.width, screen.depth = cols, rows
+    larger = screen.width > 80 or screen.depth > 24
+    if screen.fit_width or screen.fit_depth or screen.alternate or larger:
+        screen.alternate = larger
+    return screen

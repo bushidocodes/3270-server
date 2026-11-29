@@ -3,8 +3,11 @@
      unchanged; the session recognises the command). The animation — a GE box,
      a filling bar, a marquee, and a moving sprite — is effects.py played with
      the frame scheduler. This panel is the title and the key that leaves.
-     PF3 returns to the Primary Option Menu once the keyboard unlocks. -->
-<panel name="effects">Effects
+     PF3 returns to the Primary Option Menu once the keyboard unlocks.
+     WIDTH/DEPTH FIT sizes the panel to the terminal's addressable canvas
+     (model 4/5, or a Query usable area inside the 12-bit cap). With no
+     canvas, and on model 2, it stays the 24x80 default. -->
+<panel name="effects" width="FIT" depth="FIT">Effects
   <topinst>Graphic box, filling bar, scrolling line, and a moving sprite.</topinst>
   <botinst>PF3 returns to the Primary Option Menu.</botinst>
   <keyl name="EFFKEYS">
