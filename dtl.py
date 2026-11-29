@@ -927,11 +927,13 @@ class _DTLParser(HTMLParser):
         # MARGINW insets an <area>'s content horizontally (an AREA-only margin;
         # measured from the borderless origin, so the CUA default collapses to 0
         # — this text server draws no area border for the margin to sit inside).
-        marginw = int(a["marginw"]) if (tag == "area" and "marginw" in a) else 0
-        indent = base_col + (int(a["indent"]) if "indent" in a else 0) + marginw
+        # Non-numeric / minimized values fall back to 0 rather than raising
+        # ValueError/TypeError (#373); an absent attribute is already 0.
+        marginw = self._opt_int(a.get("marginw"), 0) if tag == "area" else 0
+        indent = base_col + self._opt_int(a.get("indent"), 0) + marginw
         # MARGIND reserves blank rows above (and, at close, below) an <area>'s
         # content — again 0 by default with no border.
-        margind = int(a["margind"]) if (tag == "area" and "margind" in a) else 0
+        margind = self._opt_int(a.get("margind"), 0) if tag == "area" else 0
         row = (parent["row"] if parent else 0) + margind
         # <region GRPBOX=YES> frames its content in a group box: a GE box border
         # (like the pull-down / other borders) with an optional title on the top
@@ -1010,9 +1012,10 @@ class _DTLParser(HTMLParser):
             "row": row, "row0": row, "maxbottom": row,
             "col": parent["col"] if parent else 1,
             # FLDSPACE sets the gap between a child field's prompt and its entry
-            # (the flow's fldgap); absent → inherit the parent box's gap (#122).
-            "fldgap": (int(a["fldspace"]) if "fldspace" in a
-                       else (parent["fldgap"] if parent else 1)),
+            # (the flow's fldgap); absent or non-numeric → the parent box's gap
+            # (#122, #373).
+            "fldgap": self._opt_int(
+                a.get("fldspace"), parent["fldgap"] if parent else 1),
             "dir": str(a.get("dir", "vert")).strip().lower(),
             "start_idx": len(self.screen.items),
             "explicit": False,
@@ -1086,8 +1089,8 @@ class _DTLParser(HTMLParser):
         if ctx is not None and ctx.get("dir") == "horiz" and "row" not in a:
             # Inside a horizontal flow box a divider is a vertical gutter
             # between the columns either side of it: advance the column cursor
-            # (by GUTTER, else the default gap) and draw no rule.
-            ctx["col"] += int(a["gutter"]) if "gutter" in a else self._HGAP
+            # (by a numeric GUTTER, else the default gap) and draw no rule.
+            ctx["col"] += self._opt_int(a.get("gutter"), self._HGAP)
         elif ctx is not None:
             # A horizontal rule spanning the rest of the flow box's width.
             row = ctx["row"]
@@ -1498,11 +1501,13 @@ class _DTLParser(HTMLParser):
     def _start_msg(self, tag, a):
         if not self._in_msgmbr:
             raise DTLError("<msg> outside of a <msgmbr>")
-        if "msgid" not in a:
+        if not isinstance(a.get("msgid"), str):
             # ISPF forms the id from the member name + a per-message suffix
-            # (e.g. <msgmbr name=abcd00><msg suffix=1> → abcd001).
-            if "suffix" in a and self._msgmbr_name:
-                a["msgid"] = self._msgmbr_name + a["suffix"]
+            # (e.g. <msgmbr name=abcd00><msg suffix=1> → abcd001). A minimized
+            # msgid (the attribute is present, but its value is None) is missing.
+            suffix = a.get("suffix")
+            if isinstance(suffix, str) and self._msgmbr_name:
+                a["msgid"] = self._msgmbr_name + suffix
             else:
                 raise DTLError("<msg> missing required attribute 'msgid'")
         self._tag, self._attrs, self._chars = "msg", a, []
@@ -2110,7 +2115,11 @@ class _DTLParser(HTMLParser):
         elif tag == "chdiv":
             self._emit_chdiv(a, content)
         elif tag == "msg":
-            mid = a["msgid"].upper()
+            msgid = a.get("msgid")
+            if not isinstance(msgid, str):
+                # A minimized msgid (present, value None) is not an id (#373).
+                raise DTLError("<msg> missing required attribute 'msgid'")
+            mid = msgid.upper()
             self.messages[mid] = content.strip()
             self._msg_attrs[mid] = self._message_attrs(a)
         elif tag == "checki":
@@ -2183,9 +2192,16 @@ class _DTLParser(HTMLParser):
 
     @staticmethod
     def _req_int(attrs, key, tag):
-        if key not in attrs:
+        """Required integer attribute. Missing, minimized (``None``), or
+        non-numeric values raise :class:`DTLError` rather than a raw
+        ``ValueError`` / ``TypeError``."""
+        if key not in attrs or attrs[key] is None:
             raise DTLError(f"<{tag}> missing required attribute '{key}'")
-        return int(attrs[key])
+        try:
+            return int(str(attrs[key]).strip())
+        except ValueError:
+            raise DTLError(
+                f"<{tag}> attribute '{key}' must be an integer") from None
 
     def _resolve_pos(self, a, tag):
         """Resolve an element's ``(row, col)`` from the enclosing flow box — the
@@ -3181,7 +3197,7 @@ class _DTLParser(HTMLParser):
             "required": str(a.get("required", "")).strip().lower() == "yes",
             "msg": (a.get("msg") or "").strip() or None,
             "autotab": a.get("autotab", "").lower() == "yes",
-            "line": int(a.get("line", 1)),
+            "line": self._opt_int(a.get("line", 1), 1),
             "align": a.get("align", "start").lower(),
             # FORMAT positions the shorter of (heading, data) within the column
             # formatting width: START (default) left, CENTER centred, END right.
@@ -3991,7 +4007,10 @@ class _DTLParser(HTMLParser):
         # default entry width, or a small default, so auto-flow guide fields that
         # size via the column or the variable still render.
         default_ew = (ctx.get("entwidth") if ctx else None) or 8
-        length = int(a.get("entwidth", a.get("dispmaxlen", default_ew)))
+        # ``*`` / ``%varname`` / other non-numeric ENTWIDTH values fall back
+        # rather than raising ValueError, as <selfld> already does (#373).
+        length = self._opt_int(
+            a.get("entwidth", a.get("dispmaxlen", default_ew)), default_ew)
         if fldcol + length > self.screen.width:
             # An auto-flowed field whose entry runs off the panel: our column math
             # only approximates ISPDTLC's (side-by-side dir=horiz columns
@@ -4297,9 +4316,14 @@ class _DTLParser(HTMLParser):
         parm2 = a.get("parm2")
         if ctype == "range":
             if parm2 is not None:                     # parm1=low-bound parm2=high
-                lo, hi = int(a.get("parm1")), int(parm2)
+                lo = self._req_int(a, "parm1", "checki")
+                hi = self._req_int(a, "parm2", "checki")
             elif len(words) == 2:
-                lo, hi = int(words[0]), int(words[1])
+                try:
+                    lo, hi = int(words[0]), int(words[1])
+                except ValueError:
+                    raise DTLError(
+                        '<checki type="range"> bounds must be integers') from None
             else:
                 raise DTLError('<checki type="range"> needs "min max" or parm1/parm2')
             self._checkl["checks"].append({"type": "range", "min": lo, "max": hi})
@@ -4624,8 +4648,9 @@ class _DTLParser(HTMLParser):
             else ("num", "name", "desc")
         num_int = DisplayIntensity.NORMAL if unavail else sf["numintensity"]
         # The value that selects this choice: IBM's MATCH attribute, defaulting
-        # to the displayed (auto-)number.
-        match = a.get("match", num).strip().upper()
+        # to the displayed (auto-)number. A minimized MATCH (value None) is absent.
+        raw_match = a.get("match")
+        match = (num if raw_match is None else str(raw_match)).strip().upper()
         mark = None
         if sf.get("multi") and not unavail:
             # Multiple-selection: a 1-char input field the user marks, in place of
@@ -4764,7 +4789,7 @@ class _DTLParser(HTMLParser):
         past the choice description, with the field's own description — if any — on
         the line below, indented to the description column (per Figure 96 in the DTL
         guide). Returns the number of extra rows the description consumed (0 or 1)."""
-        length = int(a.get("entwidth", 8))
+        length = self._opt_int(a.get("entwidth", 8), 8)
         # FLDSPACE sets the gap between the choice description and the entry field
         # (default 1); ALIGN positions the field's own description under it (#115).
         gap = self._opt_int(a.get("fldspace"), 1) or 1

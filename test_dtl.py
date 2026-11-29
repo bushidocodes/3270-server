@@ -6057,3 +6057,89 @@ def test_panels_define_exit_keylist():
         )
         assert s.command_for("PF3") == "EXIT"
         assert s.command_for("PF15") == "EXIT"
+
+
+def test_malformed_attributes_do_not_raise_raw_conversion_errors():
+    # #373: optional sizes that are minimized (value None) or non-numeric fall
+    # back to the same result as omitting the attribute. Required values
+    # (a range bound, a message id) raise DTLError. None of them may escape
+    # as ValueError, TypeError, or AttributeError.
+    def same(bad, good):
+        assert load_dtl(bad).render() == load_dtl(good).render()
+
+    # <area marginw> minimized was TypeError; indent/margind junk was ValueError.
+    same(
+        '<panel name="p" width="50"><area marginw><info>Body</info></area></panel>',
+        '<panel name="p" width="50"><area><info>Body</info></area></panel>',
+    )
+    same(
+        '<panel><area><region indent=abc><info>Body</info></region></area></panel>',
+        '<panel><area><region><info>Body</info></region></area></panel>',
+    )
+    same(
+        '<panel name="p" width="50"><area margind=abc><info>Body</info></area></panel>',
+        '<panel name="p" width="50"><area><info>Body</info></area></panel>',
+    )
+    # <dtacol fldspace=w> was ValueError; an unusable gap keeps the parent's.
+    same(
+        '<panel name="p" width="60"><area>'
+        '<dtacol fldspace=w><dtafld datavar="a" entwidth="5">Name</dtafld>'
+        '</dtacol></area></panel>',
+        '<panel name="p" width="60"><area>'
+        '<dtacol><dtafld datavar="a" entwidth="5">Name</dtafld>'
+        '</dtacol></area></panel>',
+    )
+    # <divider gutter=zz> in a horizontal region was ValueError.
+    horiz = (
+        '<panel><area><region dir="horiz">'
+        '<region><info>a1</info></region>{div}'
+        '<region><info>b1</info></region>'
+        '</region></area></panel>'
+    )
+    same(horiz.format(div="<divider gutter=zz>"), horiz.format(div="<divider>"))
+    # <lstcol line=q> was ValueError; the column stays on model line 1.
+    same(
+        '<panel name="p" width="40"><area><lstfld>'
+        '<lstcol datavar=a colwidth=4 usage=out line=q>A</lstfld></area></panel>',
+        '<panel name="p" width="40"><area><lstfld>'
+        '<lstcol datavar=a colwidth=4 usage=out>A</lstfld></area></panel>',
+    )
+    # <dtafld entwidth=*> / %varname was ValueError (selfld already uses _opt_int).
+    for ent in ("*", "%W"):
+        same(
+            f'<panel><dtafld datavar="u" entwidth="{ent}">User</dtafld></panel>',
+            '<panel><dtafld datavar="u">User</dtafld></panel>',
+        )
+    # <chofld entwidth=xx> was ValueError; the entry keeps the default width.
+    same(
+        '<panel name=m menu><selfld type=menu>'
+        '<choice>New:<chofld datavar=ct entwidth=xx>desc</selfld></panel>',
+        '<panel name=m menu><selfld type=menu>'
+        '<choice>New:<chofld datavar=ct>desc</selfld></panel>',
+    )
+    # <choice match> minimized was AttributeError; MATCH defaults to the number.
+    matched = load_dtl(
+        '<panel><selfld>'
+        '<choice selchar="1" name="View" match>desc</choice>'
+        '</selfld></panel>'
+    )
+    plain = load_dtl(
+        '<panel><selfld>'
+        '<choice selchar="1" name="View">desc</choice>'
+        '</selfld></panel>'
+    )
+    assert matched.selections == plain.selections == {"1": "View"}
+    assert matched.render() == plain.render()
+
+    # <checki type=range> with a missing or non-numeric bound was TypeError /
+    # ValueError. The missing-operand case already raises DTLError; these must too.
+    with pytest.raises(DTLError):
+        _check_panel('<checki type=range parm2="9"></checki>')
+    with pytest.raises(DTLError):
+        _check_panel('<checki type=range parm1=low parm2=9></checki>')
+    with pytest.raises(DTLError):
+        _check_panel('<checki type=range>low high</checki>')
+
+    # <msg msgid> minimized passed the presence check, then AttributeError on .upper().
+    with pytest.raises(DTLError):
+        load_dtl('<msgmbr name="M"><msg msgid>hi</msg></msgmbr>')
