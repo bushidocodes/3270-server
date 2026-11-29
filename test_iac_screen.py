@@ -10,12 +10,14 @@ from types import SimpleNamespace
 
 from ds3270 import field_attribute, to_ebcdic
 from screen import (
+    Color,
     ERASE_WRITE,
     EUA,
     SBA,
     SF,
     Screen,
     Text,
+    XA_BACKGROUND,
     XA_FOREGROUND,
 )
 from server import (
@@ -95,6 +97,21 @@ class _AddressFF:
 
     def render(self, buf, color=False, cols=80, rows=24, code_page=None):
         buf.extend(bytes([SBA, IAC, 0x40]))
+
+
+def test_true_white_is_escaped_as_foreground_and_background():
+    # Color.TRUE_WHITE is 0xFF (#405). Both the foreground and the background
+    # attribute must leave the socket as IAC IAC, and come back as one 0xFF.
+    assert Color.TRUE_WHITE.value == IAC
+    fg = Screen().add(Text(1, 1, "X", color=Color.TRUE_WHITE)).render(color=True)
+    bg = Screen().add(Text(1, 1, "X", background=Color.TRUE_WHITE)).render(
+        color=True, bgcolor=True)
+    for record, xa in ((fg, XA_FOREGROUND), (bg, XA_BACKGROUND)):
+        assert record.count(b"\xff\xff") == 1
+        assert record.endswith(bytes([IAC, EOR]))
+        payload = read_record(_Once(record))
+        assert bytes([xa, IAC]) in payload
+        assert payload.count(IAC) == 1
 
 
 def test_buffer_address_ff_is_escaped():

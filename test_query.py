@@ -60,6 +60,23 @@ def _reply_record(cols=80, rows=32, color=True, highlight=True):
 _WS3270_SETS = ((0x00, 0x10, 0x00, 0x02B90025), (0x01, 0x00, 0xF1, 0x03C30136))
 
 
+def _color_qr(background=False):
+    """A Color Query Reply the way x3270 builds it: 16 pairs, then — only when
+    background colour is advertised — the 4-byte self-defining parameter
+    (len=4, id=0x02, attribute, default 0xF0). The pairs include 0xFF, so a
+    parser that mistakes a colour value for that parameter reports a false
+    positive."""
+    pairs = bytearray([0x00, 0xF4])            # default colour → green
+    for i in range(0xF1, 0x100):               # F1..FF, fifteen more
+        pairs += bytes([i, i])
+    body = bytes([0x00, len(pairs) // 2]) + bytes(pairs)
+    if background:
+        body += bytes([0x04, server.QR_COLOR_BACKGROUND, 0x00, 0xF0])
+    payload = bytes([server.SF_QUERY_REPLY, server.QR_COLOR]) + body
+    length = 2 + len(payload)
+    return bytes([(length >> 8) & 0xFF, length & 0xFF]) + payload
+
+
 def _charsets(ge=True, cgcsgid=True, dbcs=False, sets=_WS3270_SETS):
     """Build a Character Sets (0x85) Query Reply structured field.
 
@@ -502,9 +519,11 @@ def _exchange_tn3270e_query(model, reply, wait=5):
         cli.settimeout(wait)
         wire = cli.recv(256)
         if reply is not None:
-            # 5-byte 3270-DATA header, then the reply, then IAC EOR. No byte
-            # here is 0xFF, so the header needs no IAC escaping.
-            cli.sendall(bytes(5) + reply + bytes([IAC, EOR]))
+            # 5-byte 3270-DATA header, then the reply, then IAC EOR. A 0xFF in
+            # the reply (true white, a colour pair) is Telnet IAC and has to be
+            # doubled; fixtures with no 0xFF are unchanged. The header is zeros.
+            cli.sendall(bytes(5) + reply.replace(b"\xff", b"\xff\xff")
+                        + bytes([IAC, EOR]))
         t.join(timeout=wait)
     finally:
         srv.close()
@@ -517,6 +536,32 @@ def _assert_query_list_sent(wire):
     """The outbound record is a TN3270E 3270-DATA header plus the Query List."""
     assert wire == (bytes(5) + _iac_escape(read_partition_query_list())
                     + bytes([IAC, EOR]))
+
+
+def test_color_query_reply_background_parameter():
+    bare = parse_query_reply(bytes([server.AID_SF]) + _color_qr(background=False))
+    assert bare["color"] is True
+    assert bare["background"] is False
+    # A minimal Colour reply (QCODE only) is the same: colour yes, background no.
+    minimal = parse_query_reply(_reply_record(color=True))
+    assert minimal["color"] is True and minimal["background"] is False
+
+    advertised = parse_query_reply(bytes([server.AID_SF]) + _color_qr(background=True))
+    assert advertised["background"] is True
+    assert advertised["color"] is True
+
+
+def test_query_terminal_records_background_color_support():
+    model = replace(server.parse_terminal_type("IBM-3279-2-E"), tn3270e=True)
+    reply = bytes([server.AID_SF]) + _usable_area(80, 24) + _color_qr(background=True)
+    out, _wire = _exchange_tn3270e_query(model, reply)
+    assert out.background_color is True
+    assert out.color is True
+
+    without = bytes([server.AID_SF]) + _usable_area(80, 24) + _color_qr(background=False)
+    mono_bg, _wire = _exchange_tn3270e_query(model, without)
+    assert mono_bg.color is True
+    assert mono_bg.background_color is False
 
 
 def test_query_terminal_folds_tn3270e_reply():
@@ -534,6 +579,7 @@ def test_query_terminal_folds_tn3270e_reply():
     assert server.QR_HIGHLIGHT in out.query_caps
     assert server.QR_CHARSETS in out.query_caps
     assert out.graphic_escape is True
+    assert out.background_color is False          # bare Colour QCODE, no SDP
     assert out.base_cgcsgid == 0x02B90025
     assert (0x01, 0x00, 0xF1, 0x03C30136) in out.char_sets
 

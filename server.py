@@ -544,6 +544,10 @@ class TerminalModel:
     # inbound AID reply came from — a standard reply carries no inline partition id.
     active_partition: int = 0
     char_sets: tuple = ()            # ((set, flags, lcid, cgcsgid), …) descriptors
+    # Color Query Reply carried the background-color self-defining parameter
+    # (id 0x02). x3270 before 4.5, and 4.5+ with qrBgColor left off, omit it
+    # and ignore XA 0x45 — those terminals get the reverse-video fallback.
+    background_color: bool = False
     # The client refused the 3270 binary framing — a line-mode (NVT/ASCII) client,
     # not a 3270 terminal. The session runs as a plain-ASCII TSO READY loop.
     nvt: bool = False
@@ -608,6 +612,10 @@ QR_CHARSETS = 0x85          # character sets
 QR_COLOR = 0x86
 QR_HIGHLIGHT = 0x87         # (extended) highlighting
 QR_REPLY_MODES = 0x88
+# Color Query Reply self-defining parameter id: default background colour.
+# x3270 4.5+ appends (length 4, this id, attribute, default colour) after the
+# colour pairs when it will honour XA_BACKGROUND (0x45). See do_qr_color.
+QR_COLOR_BACKGROUND = 0x02
 
 # Character Sets Query Reply (0x85) FLAGS byte (GA23-0059 Character Sets QR).
 CS_FLAG_GE = 0x80          # the alternate graphic (Graphic Escape) set is present
@@ -679,13 +687,38 @@ def programmed_symbols_supported(model: "TerminalModel") -> bool:
     return QR_CHARSETS in model.query_caps
 
 
+def _color_qr_background(sf: bytes) -> bool:
+    """Whether a Color Query Reply structured field advertises background colour.
+
+    After the 4-byte header the payload is ``flags``, ``NP``, ``NP`` colour
+    pairs, then self-defining parameters. x3270 4.5+ adds one of length 4
+    whose id is :data:`QR_COLOR_BACKGROUND` when it will paint XA 0x45. A
+    short reply (QCODE only) or a 16-color list with no such parameter does
+    not. A truncated parameter is ignored.
+    """
+    if len(sf) < 6:
+        return False
+    pos = 6 + sf[5] * 2
+    while pos + 1 < len(sf):
+        length = sf[pos]
+        if length < 2 or pos + length > len(sf):
+            return False
+        if sf[pos + 1] == QR_COLOR_BACKGROUND:
+            return True
+        pos += length
+    return False
+
+
 def parse_query_reply(record: bytes) -> dict:
     """Parse an inbound Query Reply record into a capabilities dict.
 
     ``record`` is the payload between the inbound AID and the IAC EOR (an AID
     0x88 followed by a run of ``[len_hi][len_lo][0x81][qcode][payload…]``
     structured fields; each ``len`` counts itself). Returns ``{qcodes,
-    usable_rows, usable_cols, color, highlight, charsets, reply_modes}``.
+    usable_rows, usable_cols, color, highlight, background, charsets,
+    reply_modes}``. ``background`` is true only when the Color reply's
+    self-defining parameters include the background-colour id
+    (:data:`QR_COLOR_BACKGROUND`); a bare Colour QCODE does not.
 
     ``qcodes`` is the full set the terminal supports — the union of the QCODEs it
     returned *and* the ones the **Summary** reply (0x80) enumerates, since a
@@ -694,7 +727,8 @@ def parse_query_reply(record: bytes) -> dict:
     set. Malformed or truncated fields are skipped defensively.
     """
     caps = {"qcodes": set(), "usable_rows": None, "usable_cols": None,
-            "color": False, "highlight": False, "charsets": False,
+            "color": False, "highlight": False, "background": False,
+            "charsets": False,
             "reply_modes": False,
             # Filled from the Character Sets (0x85) reply payload, when present:
             "char_sets": [], "ge": False, "dbcs": False, "base_cgcsgid": None}
@@ -714,6 +748,8 @@ def parse_query_reply(record: bytes) -> dict:
         if qcode == QR_SUMMARY:
             # The Summary payload is the list of supported QCODEs.
             caps["qcodes"].update(sf[4:])
+        elif qcode == QR_COLOR:
+            caps["background"] = caps["background"] or _color_qr_background(sf)
         elif qcode == QR_USABLE_AREA and len(sf) >= 10:
             # sf[4],sf[5] = flags; sf[6:8] = width (cols); sf[8:10] = height (rows)
             caps["usable_cols"] = (sf[6] << 8) | sf[7]
@@ -816,13 +852,15 @@ def query_terminal(client_socket, model: "TerminalModel") -> "TerminalModel":
     base_cgcsgid = ("0x{:08x}".format(caps["base_cgcsgid"])
                     if caps["base_cgcsgid"] is not None else None)
     logger.info("Query Reply: qcodes={}, usable={}x{}, color={}, highlight={}, "
-                "charsets={}, reply_modes={}, ge={}, dbcs={}, base_cgcsgid={}".format(
+                "background={}, charsets={}, reply_modes={}, ge={}, dbcs={}, "
+                "base_cgcsgid={}".format(
               sorted(hex(q) for q in caps["qcodes"]),
               caps["usable_cols"], caps["usable_rows"],
-              caps["color"], caps["highlight"],
+              caps["color"], caps["highlight"], caps["background"],
               caps["charsets"], caps["reply_modes"],
               caps["ge"], caps["dbcs"], base_cgcsgid))
-    updates = {"query_caps": frozenset(caps["qcodes"])}
+    updates = {"query_caps": frozenset(caps["qcodes"]),
+               "background_color": caps["background"]}
     if caps["usable_cols"] and caps["usable_rows"]:
         if caps["usable_cols"] * caps["usable_rows"] <= MAX_ADDRESSABLE_CELLS:
             updates["alt_cols"] = caps["usable_cols"]

@@ -114,7 +114,7 @@ def _drive(port, actions, model="2", tls=False, noverify=False):
     return proc.stdout + proc.stderr
 
 
-def _drive_traced(port, actions, model="2", basic=False, charset=None):
+def _drive_traced(port, actions, model="2", basic=False, charset=None, extra=None):
     """Like :func:`_drive`, but also captures the emulator's protocol trace and
     returns ``(output, trace_text)``. The trace records exactly what the emulator
     SENT and RCVD on the wire, so assertions on it are deterministic — unlike
@@ -129,6 +129,8 @@ def _drive_traced(port, actions, model="2", basic=False, charset=None):
         cmd = [EMULATOR, "-model", model, "-trace", "-tracefile", trace_path]
         if charset:
             cmd += ["-charset", charset]
+        if extra:
+            cmd += list(extra)
         cmd.append(_host_arg(port, basic=basic))
         try:
             proc = subprocess.run(
@@ -697,6 +699,38 @@ def test_ws3270_accepts_iac_escaped_data_ff():
     assert rows.index("AFTER") == rows.index("BEFORE") + 2, rows[:6]
     # SF + protected attribute 0x60, then the data byte doubled (not one 0xFF).
     assert "1d60ffff" in trace.lower(), trace[-2000:]
+
+
+def test_s3270_background_color_paints_a_fill():
+    """A space fill with background colour (XA 0x45) is accepted by an emulator
+    that advertises it. x3270 leaves the report off unless ``qrBgColor`` is set
+    (older GDDM crashed on it), and builds before 4.5 have no background colour
+    at all — both skip, the same way a missing emulator skips the other smoke
+    tests. The reverse-video fallback covers them."""
+    _require_emulator()
+    port, result, thread = _query_one_terminal()
+    _drive_traced(port, ["Wait(4,Output)", "Quit()"],
+                  extra=["-set", "qrBgColor"])
+    thread.join(5)
+    model = result.get("model")
+    if model is None or not model.background_color:
+        pytest.skip("emulator Query Reply does not advertise background color")
+
+    from screen import Screen, Text, Color
+    scr = (Screen()
+           .add(Text(1, 1, "BGOK"))
+           .add(Text(2, 1, " " * 20, background=Color.BLUE)))
+    port = _serve_one_screen(scr.render(color=True, bgcolor=True))
+    out, trace = _drive_traced(port, [
+        "Wait(3,Output)",
+        "Ascii()",
+        "Quit()",
+    ], basic=True, extra=["-set", "qrBgColor"])
+    assert "BGOK" in out, out[-1500:]
+    # SFE background pair: XA 0x45, blue 0xF1. A terminal that rejected the
+    # order would not paint BGOK on the following row either.
+    assert "45f1" in trace.lower(), trace[-2000:]
+    assert "Data stream error" not in trace
 
 
 def test_ws3270_renders_character_level_set_attribute():

@@ -75,6 +75,7 @@ SFE = 0x29
 XA_BASIC = 0xC0        # pair type: the all-character / basic field attribute
 XA_HIGHLIGHT = 0x41    # pair type: extended highlighting
 XA_FOREGROUND = 0x42   # pair type: foreground colour
+XA_BACKGROUND = 0x45   # pair type: background colour (x3270 4.5+; ignored before)
 XA_OUTLINING = 0xC2    # pair type: field outlining (the four box lines)
 # Repeat to Address: fill the buffer from the current position up to a stop
 # address with one repeated character — 4 bytes for any run length, versus one
@@ -96,8 +97,15 @@ _RA_MIN_RUN = 5
 
 
 class Color(Enum):
-    """3270 extended foreground colours (attribute type 0x42)."""
+    """3270 extended colours (attribute types 0x42 foreground and 0x45 background).
+
+    ``F1``–``F7`` are the seven base colours (``WHITE`` is neutral/white, the
+    usual default foreground). ``F0`` and ``F8``–``FF`` complete the 16-color
+    host palette: neutral/black, black, deep blue, orange, purple, pale green,
+    pale turquoise, gray, and true white (``0xFF``).
+    """
     DEFAULT = 0x00
+    NEUTRAL_BLACK = 0xF0
     BLUE = 0xF1
     RED = 0xF2
     PINK = 0xF3
@@ -105,6 +113,14 @@ class Color(Enum):
     TURQUOISE = 0xF5
     YELLOW = 0xF6
     WHITE = 0xF7
+    BLACK = 0xF8
+    DEEP_BLUE = 0xF9
+    ORANGE = 0xFA
+    PURPLE = 0xFB
+    PALE_GREEN = 0xFC
+    PALE_TURQUOISE = 0xFD
+    GRAY = 0xFE
+    TRUE_WHITE = 0xFF
 
 
 class Highlight(Enum):
@@ -178,19 +194,42 @@ def _role_colour(color: Optional[Color], role: Optional[str]) -> Optional[Color]
     return color if color is not None else _CUA_COLORS.get(role)
 
 
+def _resolve_background(color, highlight, background, bgcolor: bool):
+    """Return ``(color, highlight, background)`` to actually emit.
+
+    A terminal that advertised background colour gets ``XA_BACKGROUND`` (0x45).
+    Any other colour terminal gets the fill the old way: reverse video, with
+    the background colour as the foreground, which paints the cell on an
+    emulator that ignores 0x45 (x3270 before 4.5, or a Query Reply without the
+    background-color self-defining parameter). ``Color.DEFAULT`` and ``None``
+    mean "no background". The caller passes ``background=None`` on a mono
+    render, so this never changes a mono stream.
+    """
+    if background is None or background == Color.DEFAULT:
+        return color, highlight, None
+    if bgcolor:
+        return color, highlight, background
+    return background, Highlight.REVERSE, None
+
+
 def _emit_field_start(buf: bytearray, fa: int,
                       color: Optional[Color], highlight: Optional[Highlight],
-                      outline: "Optional[Outline]" = None) -> None:
+                      outline: "Optional[Outline]" = None, *,
+                      background: Optional[Color] = None, bgcolor: bool = False) -> None:
     """Emit a field start into ``buf``.
 
     With no extended attributes this is the classic ``SF`` + attribute byte —
     byte-for-byte what the mono panels have always produced. With a colour,
-    highlight and/or outlining it is an ``SFE`` carrying the basic field
-    attribute (type 0xC0) plus one pair per extended attribute.
+    background, highlight and/or outlining it is an ``SFE`` carrying the basic
+    field attribute (type 0xC0) plus one pair per extended attribute.
     """
+    color, highlight, background = _resolve_background(
+        color, highlight, background, bgcolor)
     pairs = []
     if color is not None and color != Color.DEFAULT:
         pairs.append((XA_FOREGROUND, color.value))
+    if background is not None:
+        pairs.append((XA_BACKGROUND, background.value))
     if highlight is not None and highlight != Highlight.DEFAULT:
         pairs.append((XA_HIGHLIGHT, highlight.value))
     if outline is not None and outline != Outline.NONE:
@@ -210,30 +249,52 @@ def _emit_field_start(buf: bytearray, fa: int,
 
 def _emit_attr_runs(buf: bytearray, runs, base_color: Optional[Color],
                     base_highlight: Optional[Highlight],
-                    code_page: str = None) -> None:
+                    code_page: str = None, *,
+                    base_background: Optional[Color] = None,
+                    bgcolor: bool = False) -> None:
     """Emit a field's text as a sequence of attribute runs, each preceded by
     ``SA`` orders setting the foreground colour and highlight for the characters
     that follow. A run whose colour/highlight is ``None`` falls back to the
     field's base attribute, so a plain run re-asserts the base — that is how the
-    text returns to normal after an emphasised phrase.
+    text returns to normal after an emphasised phrase. A 4th element, when
+    present, is that run's background; otherwise the field's background is used.
 
     An SA order sets the *current character attribute* for every character
     stored after it in the whole write — SBA/SF/SFE do not clear it — so after
     the last run each attribute that was left non-default is reset to 0x00
     ("use the field attribute"), as ISPF does. Otherwise the last run's colour
-    would bleed into every item rendered after this one (#345)."""
-    last_fg = last_hl = 0x00
-    for text, run_color, run_highlight in runs:
+    would bleed into every item rendered after this one (#345). Background is
+    emitted only when one is set, so a run list with no background stays
+    byte-for-byte the foreground/highlight stream.
+    """
+    last_fg = last_hl = last_bg = 0x00
+    saw_bg = False
+    for run in runs:
+        text, run_color = run[0], run[1]
+        run_highlight = run[2] if len(run) > 2 else None
+        run_background = run[3] if len(run) > 3 else None
         color = run_color if run_color is not None else base_color
         highlight = run_highlight if run_highlight is not None else base_highlight
+        background = run_background if run_background is not None else base_background
+        color, highlight, background = _resolve_background(
+            color, highlight, background, bgcolor)
         last_fg = color.value if color not in (None, Color.DEFAULT) else 0x00
         last_hl = highlight.value if highlight not in (None, Highlight.DEFAULT) else 0x00
+        last_bg = background.value if background is not None else 0x00
         buf.append(SA)
         buf.append(XA_FOREGROUND)
         buf.append(last_fg)
         buf.append(SA)
         buf.append(XA_HIGHLIGHT)
         buf.append(last_hl)
+        # Re-assert (or clear) the background so a coloured phrase does not
+        # leave the previous run's fill in place. Skipped entirely when no run
+        # has a background, which keeps the SA stream unchanged (#345).
+        if background is not None or saw_bg:
+            saw_bg = True
+            buf.append(SA)
+            buf.append(XA_BACKGROUND)
+            buf.append(last_bg)
         buf.extend(_display(text, code_page))
     if last_fg != 0x00:
         buf.append(SA)
@@ -242,6 +303,10 @@ def _emit_attr_runs(buf: bytearray, runs, base_color: Optional[Color],
     if last_hl != 0x00:
         buf.append(SA)
         buf.append(XA_HIGHLIGHT)
+        buf.append(0x00)
+    if last_bg != 0x00:
+        buf.append(SA)
+        buf.append(XA_BACKGROUND)
         buf.append(0x00)
 
 
@@ -500,6 +565,7 @@ class Text:
     text: str
     intensity: DisplayIntensity = DisplayIntensity.NORMAL
     color: Optional[Color] = None
+    background: Optional[Color] = None
     highlight: Optional[Highlight] = None
     outline: Optional["Outline"] = None
     # CUA element role (e.g. "title", "num") → a default colour on colour
@@ -528,31 +594,45 @@ class Text:
 
     @classmethod
     def rich(cls, row, col, runs, *, intensity=DisplayIntensity.NORMAL,
-             role=None, color=None, highlight=None) -> "Text":
+             role=None, color=None, highlight=None, background=None) -> "Text":
         """Build a single protected field whose text is coloured in segments.
 
-        ``runs`` is a list of ``(text, color)`` or ``(text, color, highlight)``;
-        a ``None`` colour/highlight uses the field's base attribute. The field's
-        ``text`` is the concatenation, so on a mono terminal it renders exactly
-        like a plain :class:`Text` of that string."""
-        norm = [(r[0], r[1], r[2] if len(r) > 2 else None) for r in runs]
-        return cls(row, col, "".join(t for t, _, _ in norm), intensity=intensity,
-                   role=role, color=color, highlight=highlight, runs=norm)
+        ``runs`` is a list of ``(text, color)``, ``(text, color, highlight)`` or
+        ``(text, color, highlight, background)``; a ``None`` colour/highlight
+        uses the field's base attribute. The field's ``text`` is the
+        concatenation, so on a mono terminal it renders exactly like a plain
+        :class:`Text` of that string. A run background is kept only when set,
+        so a phrase with no background stays a 3-tuple.
+        """
+        norm = []
+        for r in runs:
+            hilite = r[2] if len(r) > 2 else None
+            bg = r[3] if len(r) > 3 else None
+            if bg is not None:
+                norm.append((r[0], r[1], hilite, bg))
+            else:
+                norm.append((r[0], r[1], hilite))
+        return cls(row, col, "".join(r[0] for r in norm), intensity=intensity,
+                   role=role, color=color, highlight=highlight,
+                   background=background, runs=norm)
 
     def render(self, buf: bytearray, color: bool = False, cols: int = 80,
-               rows: int = 24, code_page: str = None) -> None:
+               rows: int = 24, code_page: str = None, bgcolor: bool = False) -> None:
         _emit_sba(buf, self.row, self.col, cols)
         fa = field_attribute(display=self.intensity, protected=True,
                              detectable=self.detectable or self.designator is not None)
         base_color = _role_colour(self.color, self.role) if color else None
         base_highlight = self.highlight if color else None
+        base_background = self.background if color else None
         _emit_field_start(buf, fa, base_color, base_highlight,
-                          self.outline if color else None)
+                          self.outline if color else None,
+                          background=base_background, bgcolor=bgcolor)
         # A detectable text's leading designator character (the cursor-select
         # key reads it) precedes the text.
         text = (self.designator + self.text) if self.designator else self.text
         if self.runs is not None and color:
-            _emit_attr_runs(buf, self.runs, base_color, base_highlight, code_page)
+            _emit_attr_runs(buf, self.runs, base_color, base_highlight, code_page,
+                            base_background=base_background, bgcolor=bgcolor)
         elif len(text) >= _RA_MIN_RUN and len(set(text)) == 1:
             # A long run of one character (a rule line / fill) — repeat it with a
             # single RA order instead of one byte per character. The field start
@@ -609,6 +689,7 @@ class GraphicText:
     codes: bytes
     intensity: DisplayIntensity = DisplayIntensity.NORMAL
     color: Optional[Color] = None
+    background: Optional[Color] = None
     highlight: Optional[Highlight] = None
     role: Optional[str] = _dc_field(default=None, compare=False)
 
@@ -636,14 +717,16 @@ class GraphicText:
                    + bytes([Line.BOTTOM_RIGHT.value]), **kw)
 
     def render(self, buf: bytearray, color: bool = False, cols: int = 80,
-               rows: int = 24, code_page: str = None) -> None:
+               rows: int = 24, code_page: str = None, bgcolor: bool = False) -> None:
         # ``code_page`` is accepted for the uniform item-render call; every glyph
         # here comes from the graphic (GE) set, so no code page is involved.
         _emit_sba(buf, self.row, self.col, cols)
         fa = field_attribute(display=self.intensity, protected=True)
         base_color = _role_colour(self.color, self.role) if color else None
         base_highlight = self.highlight if color else None
-        _emit_field_start(buf, fa, base_color, base_highlight)
+        base_background = self.background if color else None
+        _emit_field_start(buf, fa, base_color, base_highlight,
+                          background=base_background, bgcolor=bgcolor)
         _emit_graphic(buf, self.row, self.col, self.codes, cols, rows)
 
 
@@ -672,6 +755,7 @@ class Field:
     cursor: bool = False
     terminator: bool = True
     color: Optional[Color] = None
+    background: Optional[Color] = None
     highlight: Optional[Highlight] = None
     outline: Optional["Outline"] = None
     # Fill character for the field width not covered by ``default`` — the DTL
@@ -726,7 +810,7 @@ class Field:
         return self.row * cols + (self.col + 1)
 
     def render(self, buf: bytearray, color: bool = False, cols: int = 80,
-               rows: int = 24, code_page: str = None) -> None:
+               rows: int = 24, code_page: str = None, bgcolor: bool = False) -> None:
         display = DisplayIntensity.NON_DISPLAY if self.hidden else self.intensity
         ftype = FieldType.NUMERIC if self.numeric else FieldType.ALPHANUMERIC
         _emit_sba(buf, self.row, self.col, cols)
@@ -739,11 +823,14 @@ class Field:
         )
         # A hidden (password) field keeps its non-display attribute; colouring it
         # would be pointless and could fight the non-display intensity.
+        show = color and not self.hidden
         _emit_field_start(
             buf, fa,
-            _role_colour(self.color, self.role) if (color and not self.hidden) else None,
-            self.highlight if (color and not self.hidden) else None,
-            self.outline if (color and not self.hidden) else None,
+            _role_colour(self.color, self.role) if show else None,
+            self.highlight if show else None,
+            self.outline if show else None,
+            background=self.background if show else None,
+            bgcolor=bgcolor,
         )
         # A detectable field's leading designator character occupies the first data
         # byte (the cursor-select key reads/toggles it); the rest of the width holds
@@ -761,6 +848,31 @@ class Field:
             crow, ccol = _wrap_buffer_pos(self.row, self.col + 1, cols, rows)
             _emit_sba(buf, crow, ccol, cols)
             buf.append(IC)
+
+
+def _bgcolor_enabled(session, bgcolor):
+    """Whether this render may emit XA 0x45.
+
+    An explicit ``bgcolor`` wins. Otherwise the session model's Query Reply
+    flag (``background_color``) decides. No session, or a terminal that did
+    not advertise background colour, means the reverse-video fallback.
+    """
+    if bgcolor is not None:
+        return bool(bgcolor)
+    model = getattr(session, "model", None) if session is not None else None
+    return bool(getattr(model, "background_color", False))
+
+
+def _paint_item(item, buf, *, color, cols, rows, code_page, bgcolor):
+    """Render one item. ``bgcolor`` is passed only when the renderer accepts
+    it, so a stand-in item (tests) keeps its original signature."""
+    kw = {"color": color, "cols": cols, "rows": rows, "code_page": code_page}
+    if bgcolor:
+        fn = getattr(item.render, "__func__", item.render)
+        names = getattr(getattr(fn, "__code__", None), "co_varnames", ())
+        if "bgcolor" in names:
+            kw["bgcolor"] = True
+    item.render(buf, **kw)
 
 
 @dataclass
@@ -1100,7 +1212,8 @@ class Screen:
         return self.add(Field(row, col, length, **kw))
 
     def render(self, color: bool = None,
-               session: "Optional[SessionContext]" = None) -> bytes:
+               session: "Optional[SessionContext]" = None,
+               bgcolor: bool = None) -> bytes:
         """Render to a 3270 data stream. When ``color`` is true, items carrying
         a colour/highlight emit Start Field Extended; otherwise (a mono terminal,
         or an item with no colour) they emit plain Start Field, so the mono data
@@ -1111,9 +1224,16 @@ class Screen:
         ``color`` is omitted — so a render is deterministic with no thread-local
         setup. An explicit ``color`` always wins. With no ``session``, text
         encodes through the ambient thread-local shim, exactly as before.
+
+        ``bgcolor`` is whether the terminal paints background colour (XA 0x45).
+        Omitted, it comes from ``session.model.background_color`` — set when the
+        Color Query Reply carries the background self-defining parameter. Without
+        that, a background falls back to reverse video. An item with no
+        background is unchanged either way.
         """
         if color is None:
             color = session.color if session is not None else False
+        bgcolor = _bgcolor_enabled(session, bgcolor)
         code_page = session.code_page if session is not None else None
         buf = bytearray()
         if self.erase:
@@ -1131,8 +1251,8 @@ class Screen:
             # otherwise reappear on row 0 and corrupt the top of the screen.
             if not (0 <= getattr(item, "row", 0) < self.depth):
                 continue
-            item.render(buf, color=color, cols=self.width, rows=self.depth,
-                        code_page=code_page)
+            _paint_item(item, buf, color=color, cols=self.width, rows=self.depth,
+                        code_page=code_page, bgcolor=bgcolor)
         if self.cursor_at is not None:
             _emit_sba(buf, self.cursor_at[0], self.cursor_at[1], self.width)
             buf.append(IC)
@@ -1142,7 +1262,8 @@ class Screen:
                        cursor_at: Optional[Tuple[int, int]] = None,
                        session: "Optional[SessionContext]" = None,
                        keyboard_restore: bool = True,
-                       sound_alarm: Optional[bool] = None) -> bytes:
+                       sound_alarm: Optional[bool] = None,
+                       bgcolor: bool = None) -> bytes:
         """Render a plain **Write** (0xF1) that updates only ``items``, leaving
         the rest of the presentation space — and the modified-data tags — alone.
 
@@ -1151,7 +1272,8 @@ class Screen:
         Used to patch a message line or status field in place (e.g. the ISPF
         menu redisplaying "INVALID OPTION" without clobbering the typed option).
         ``cursor_at`` optionally repositions the cursor with an ``IC`` order.
-        ``session``/``color`` resolve exactly as in :meth:`render` (#352).
+        ``session``/``color``/``bgcolor`` resolve exactly as in :meth:`render`
+        (#352, background colour from the Query Reply).
 
         ``keyboard_restore`` defaults to True: the ISPF message line unlocks the
         keyboard for the next entry. An animation frame passes False so the
@@ -1160,6 +1282,7 @@ class Screen:
         """
         if color is None:
             color = session.color if session is not None else False
+        bgcolor = _bgcolor_enabled(session, bgcolor)
         code_page = session.code_page if session is not None else None
         if sound_alarm is None:
             sound_alarm = self.sound_alarm
@@ -1172,8 +1295,8 @@ class Screen:
             )
         )
         for item in items:
-            item.render(buf, color=color, cols=self.width, rows=self.depth,
-                        code_page=code_page)
+            _paint_item(item, buf, color=color, cols=self.width, rows=self.depth,
+                        code_page=code_page, bgcolor=bgcolor)
         if cursor_at is not None:
             _emit_sba(buf, cursor_at[0], cursor_at[1], self.width)
             buf.append(IC)
