@@ -81,15 +81,17 @@ Option `6` (Command) — after typing `TIME`:
 Option `1` (View) browsing the ISPF menu's own source (`1` → member `ISPF`):
 
 ```
-BROWSE    ISPF.ISPPLIB(ISPF)                          Line 00000001
+BROWSE    ISPF.ISPPLIB(ISPF)                           Line 00000001
 <!DOCTYPE DM SYSTEM>
-<!-- ISPF 7.1.0 Primary Option Menu, in Dialog Tag Language (DTL subset).
-     Renders byte-for-byte identically to screens.build_ispf_menu().
-     &ZUSER (padded to 8) and &ZTIME are ISPF dialog variables substituted at
-     load time; the transient short message (row 2) is injected at runtime. -->
-<panel name="ispfmenu" title="ISPF Primary Option Menu" help="ispfhelp">
+<!-- ISPF 7.1.0 Primary Option Menu, in Dialog Tag Language (DTL subset). Auto-flow
+     (ISPDTLC-idiomatic): <selfld type=menu> with no grid, choices carry their
+     option value as SELCHAR (0, gaps at 8, and X), and the keyword+description are
+     folded into the padded choice text. The two-column User ID/Time footer is a
+     <region dir=horiz> of two stacked <region>s (no explicit row/col).
+     &ZUSER (padded to 8) and &ZTIME are substituted at load time. -->
+<panel name="ispfmenu" help="ispfhelp" cursor="ZCMD">ISPF Primary Option Menu
   ...
-Lines 1-22 of 54     PF7=Up  PF8=Down  PF3=Exit
+Lines 1-22 of 74     PF7=Up  PF8=Down  PF3=Exit
 ```
 
 ## Quick start
@@ -173,7 +175,7 @@ Screens are built with authentic 3270 orders:
 
 The Write Control Character (WCC) sent after ERASE_WRITE uses `0x43` — the correct x3270/wc3270 bit layout (`WCC_RESET_BIT | WCC_KEYBOARD_RESTORE_BIT | WCC_RESET_MDT_BIT`) — so the keyboard unlocks immediately after every screen update.
 
-**Compact fills (RA).** A rule line or fill is a run of one repeated character. Instead of one byte per character, `Text.render` emits a single **Repeat to Address** (`RA`, `0x3C`) order for any run of 5+ identical characters — 4 bytes regardless of length. The rendered result is identical (verified against ws3270, which processes `RepeatToAddress`); only the wire stream is shorter. Because both the DTL parser and the `screens.py` builders render through the same code, the panels stay byte-for-byte equal to each other.
+**Compact fills (RA).** A rule line or fill is a run of one repeated character. Instead of one byte per character, `Text.render` emits a single **Repeat to Address** (`RA`, `0x3C`) order for any run of 5+ identical characters — 4 bytes regardless of length. The rendered result is identical (verified against ws3270, which processes `RepeatToAddress`); only the wire stream is shorter.
 
 **Clearing input (EUA).** `Screen.render_erase_input()` sends a plain Write with an **Erase Unprotected to Address** (`EUA`, `0x12`) order that nulls every *unprotected* (input) field while leaving the protected text on screen — the native "clear the entry fields" operation. It pairs with `render_partial` to reset a form's input in place without repainting the panel (verified on ws3270: a typed field clears while its label stays).
 
@@ -225,10 +227,10 @@ Two further #102 follow-ups round out the outbound structured-field surface, bot
 ```
 ds3270.py       — pure 3270 codec primitives: order constants, coded addresses, field attributes, EBCDIC
 server.py       — TN3270 protocol: negotiation, session loop
+session.py      — the session loop: send_tso_logon, send_ispf_menu, and panel routing
 structured_fields.py — outbound Write-Structured-Field builders (Query, Set Reply Mode, Erase/Reset,
                   partitions, Load PS), each a one-liner over the wsf() framing primitive (#353)
 screen.py       — Screen/Field model: renders to a 3270 data stream, parses responses
-screens.py      — the two panels built as Screen objects (the in-code reference)
 dtl.py          — Dialog Tag Language parser: load_panel() → Screen, load_message_member() → MessageCatalog
 panels/         — the screens authored declaratively (ISPF ISPPLIB)
   logon.dtl       z/OS TSO/E LOGON panel
@@ -364,9 +366,9 @@ this parser's support status, judged on **attribute coverage** — **5 fully sup
 `test_dtl_examples.py` renders each through our parser. It's a yardstick for how close the subset
 is to the real reference. A panel is an implicit **flow box** (elements that omit `row`/`col` flow
 down from the top), the parser honours DTL's **omitted end tags**, and text/list tags
-(`<p>`/`<li>`/`<dt>`/…) flow as protected lines — together taking the renderable count from **0 to
-87** of 145. The rest still need more tags (list fields, action processing) tracked in the repo's
-issues, and the test ratchets a non-regressing renderable count as features land.
+(`<p>`/`<li>`/`<dt>`/…) flow as protected lines — together taking the renderable count from **0** to
+`RENDER_BASELINE` in `test_dtl_examples.py` (currently **137** of 145). The test ratchets that
+count so it never regresses.
 
 ### Real-emulator smoke test
 
