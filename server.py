@@ -1295,6 +1295,11 @@ def run_nvt_session(client_socket, initial=b""):
             need_prompt = False
         nl = buf.find(b"\n")
         if nl == -1:
+            # Same bound as the 3270 framing paths: a client that never sends a
+            # newline must not grow this accumulator until the idle timeout.
+            if len(buf) > MAX_BUFFER_SIZE:
+                print(f"WARNING: client buffer exceeded {MAX_BUFFER_SIZE} bytes; closing connection")
+                return
             try:
                 chunk = client_socket.recv(1024)
             except OSError:
