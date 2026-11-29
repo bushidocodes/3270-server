@@ -372,11 +372,15 @@ class TN3270EStream:
     def _next_unit(self):
         """One framing unit from ``_rxbuf``: ``("record", bytes-before-IAC-EOR)``
         or ``("cmd", command-byte)`` for a standalone Telnet command (AO/IP/…).
-        Processes the Telnet layer — IAC IAC is data, IAC EOR ends a record,
-        option triplets and SB…SE are spliced out — reading as needed."""
+        Processes the Telnet layer — IAC IAC collapses to one data 0xFF, IAC EOR
+        ends a record, option triplets and SB…SE are spliced out — reading as
+        needed."""
+        # ``i`` persists across reads. Collapsing IAC IAC deletes the escape
+        # byte in place; restarting at 0 would treat the remaining 0xFF as a
+        # new Telnet command (and 0xFF 0xEF as a false end-of-record).
+        buf = self._rxbuf
+        i = 0
         while True:
-            buf = self._rxbuf
-            i = 0
             while i < len(buf):
                 if buf[i] != IAC:
                     i += 1
@@ -388,8 +392,9 @@ class TN3270EStream:
                     rec = bytes(buf[:i])
                     del buf[:i + 2]
                     return ("record", rec)
-                if c == IAC:                     # escaped 0xFF → data
-                    i += 2
+                if c == IAC:                     # IAC IAC → one 0xFF data byte
+                    del buf[i]
+                    i += 1
                     continue
                 if c in (WILL, WONT, DO, DONT):  # a mid-session option: splice out
                     del buf[i:i + 3]
