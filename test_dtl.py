@@ -4008,6 +4008,42 @@ def test_textline_builds_a_zoned_panel_title():
     assert next(it.row for it in s.items if it.text == "Intro") >= 1
 
 
+def test_empty_text_divider_draws_no_field():
+    # #376: the "TYPE/DIV = text, then FORMAT within the span" path was copied
+    # per tag. <divider>, <area>, <da> and <chdiv> draw nothing for an empty
+    # caption. <ga> and <dldiv>/<pldiv> emitted a zero-length rule field, and
+    # FORMAT=END parked that field on the column just past the span — which
+    # also made the following paragraph skip an extra row, because the phantom
+    # field occupied the divider row.
+    def row_of(screen, text):
+        return next(it.row for it in screen.items if getattr(it, "text", None) == text)
+
+    ga_text = load_dtl(
+        '<panel width="40"><area><p>Above'
+        '<ga div="text" text="   " format="end" depth="1">'
+        '<p>Below</area></panel>')
+    ga_blank = load_dtl(
+        '<panel width="40"><area><p>Above'
+        '<ga div="blank" depth="1">'
+        '<p>Below</area></panel>')
+    assert not [it for it in ga_text.items if getattr(it, "text", None) == ""]
+    assert row_of(ga_text, "Below") == row_of(ga_blank, "Below")
+
+    for src in (
+        '<panel name=p width=40><area><info><dl tsize=6>'
+        '<dt>A<dd>Apple<dldiv type=text format=end>   '
+        '<dt>B<dd>Berry</dl></info></area></panel>',
+        '<panel name=p width=40><area><info><parml>'
+        '<pt>A<pd>Apple<pldiv type=text>'
+        '<pt>B<pd>Berry</parml></info></area></panel>',
+    ):
+        s = load_dtl(src)
+        assert not [it for it in s.items if getattr(it, "text", None) == ""]
+        apple = next(it for it in s.items if getattr(it, "text", None) == "Apple")
+        berry = next(it for it in s.items if getattr(it, "text", None) == "Berry")
+        assert berry.row == apple.row + 2          # the divider row is still consumed
+
+
 def test_ga_reserves_a_region_framed_by_dividers():
     # #117: <ga> reserves DEPTH lines for a graphic area, framed by an optional
     # DIV divider before and after. The graphic itself (GDDM, #102) can't render
