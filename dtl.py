@@ -329,6 +329,19 @@ _CONTENT_TAGS = _TEXT_TAGS + ("dtafld", "cmdarea", "choice", "chdiv", "figcap",
 _FIELD_TAGS = ("dtafld", "cmdarea")
 
 
+def _bind_emit(method, *names):
+    """Adapt ``self.<method>(...)`` to the emit-registry signature.
+
+    Emit handlers are called as ``(self, tag, a, content, runs)``. ``names``
+    picks which of those the existing emitter takes, in order.
+    """
+    def handler(self, tag, a, content, runs):
+        vals = {"tag": tag, "a": a, "content": content, "runs": runs}
+        return getattr(self, method)(*(vals[name] for name in names))
+    handler.__name__ = method
+    return handler
+
+
 def _truthy(value, default=False):
     if value is None:
         return default
@@ -1925,11 +1938,12 @@ class _DTLParser(HTMLParser):
         self._in_msgmbr = False
 
     # ── tag-handler registries ───────────────────────────────────────────────
-    # {tag -> handler} dispatch tables for handle_starttag / handle_endtag.
-    # The *_INLINE registries hold the inline/annotating tags dispatched before
-    # the implicit flush (handlers return True when they consume the tag).
-    # Values are plain functions (class-body references), called with an
-    # explicit ``self`` — the same registry pattern as server._SELECTION_HANDLERS.
+    # {tag -> handler} dispatch tables for handle_starttag / handle_endtag /
+    # _emit_current. The *_INLINE registries hold the inline/annotating tags
+    # dispatched before the implicit flush (handlers return True when they
+    # consume the tag). Values are plain functions (class-body references),
+    # called with an explicit ``self`` — the same registry pattern as
+    # server._SELECTION_HANDLERS.
 
     _START_INLINE = {
         "comment": _inline_start_skip,
@@ -2067,6 +2081,96 @@ class _DTLParser(HTMLParser):
         "notel": _end_list,
     }
 
+    # Emit handlers for the four captured tags whose body is not an existing
+    # emitter. Signature matches the rest of _EMIT_HANDLERS.
+
+    def _emit_textseg(self, tag, a, content, runs):
+        if self._textline is not None:
+            seg = " ".join(content.split())
+            width = self._opt_int(a.get("width"))
+            if width:                     # WIDTH reserves space for the segment
+                seg = seg[:width].ljust(width)
+            self._textline.append((seg, str(a.get("expand", "")).strip().lower()))
+
+    def _emit_lstgrp_heading(self, tag, a, content, runs):
+        if self._lstgrp is not None:
+            self._lstgrp["heading"] = " ".join(content.split())
+
+    def _emit_captured_dtafld(self, tag, a, content, runs):
+        # A <dtafld> row is prompt + entry + description. The inline text is
+        # the prompt and a nested <dtafldd> is the trailing description; but
+        # when the field has *only* a <dtafldd> (no inline text), it stands in
+        # as the prompt (the shorthand the bundled panels use).
+        inline = "".join(self._chars)
+        dtafldd = self._dtafldd if isinstance(self._dtafldd, str) else None
+        if dtafldd is not None and inline.strip():
+            prompt, description = inline, dtafldd
+        else:
+            prompt, description = content, None
+        self._emit_dtafld(a, prompt, description)
+
+    def _emit_captured_msg(self, tag, a, content, runs):
+        msgid = a.get("msgid")
+        if not isinstance(msgid, str):
+            # A minimized msgid (present, value None) is not an id (#373).
+            raise DTLError("<msg> missing required attribute 'msgid'")
+        mid = msgid.upper()
+        self.messages[mid] = content.strip()
+        self._msg_attrs[mid] = self._message_attrs(a)
+
+    # Specialised tags are listed after the generic text handler so they win
+    # where a tag is in both (li / headings / note / lines are also _TEXT_TAGS).
+    # <xmp> is preformatted like <lines>: authored breaks and spacing count.
+    _EMIT_HANDLERS = {
+        **dict.fromkeys(
+            _TEXT_TAGS, _bind_emit("_emit_info", "a", "content", "tag", "runs")),
+        "li": _bind_emit("_emit_listitem", "a", "content", "runs"),
+        **dict.fromkeys(
+            ("dt", "dd", "pt", "pd"),
+            _bind_emit("_emit_defitem", "tag", "a", "content")),
+        **dict.fromkeys(
+            ("dtseg", "ptseg"), _bind_emit("_emit_dtseg", "tag", "content")),
+        **dict.fromkeys(
+            ("dthd", "ddhd"), _bind_emit("_emit_defhead", "tag", "a", "content")),
+        **dict.fromkeys(
+            ("dldiv", "pldiv"), _bind_emit("_emit_listdiv", "a", "content")),
+        "divider": _bind_emit("_emit_divider", "a", "content", "runs"),
+        "textseg": _emit_textseg,
+        **dict.fromkeys(
+            ("lines", "xmp"), _bind_emit("_emit_lines", "a", "content")),
+        "lstgrp": _emit_lstgrp_heading,
+        "lstcol": _bind_emit("_add_lstcol", "a", "content"),
+        **dict.fromkeys(
+            ("note", "nt"), _bind_emit("_emit_note", "tag", "a", "content")),
+        **dict.fromkeys(
+            _HEADING_TAGS,
+            _bind_emit("_emit_heading", "tag", "a", "content", "runs")),
+        "grphdr": _bind_emit("_emit_grphdr", "a", "content", "runs"),
+        "dtafld": _emit_captured_dtafld,
+        "cmdarea": _bind_emit("_emit_cmdarea", "a", "content"),
+        "choice": _bind_emit("_emit_choice", "a", "content"),
+        "chdiv": _bind_emit("_emit_chdiv", "a", "content"),
+        "msg": _emit_captured_msg,
+        "checki": _bind_emit("_emit_checki", "a", "content"),
+        "xlati": _bind_emit("_emit_xlati", "a", "content"),
+        "figcap": _bind_emit("_store_figcap", "content"),
+    }
+
+    # Self-closing tags whose end is exactly handle_endtag. Skip directives,
+    # an empty <selfld>, <varlist> and <msgmbr> close differently and stay
+    # special-cased in handle_startendtag.
+    _STARTEND_CLOSE_TAGS = frozenset(_CONTENT_TAGS + (
+        "ul", "ol", "sl", "dl", "parml", "notel",
+        "dtafldd",
+        "keyl", "keyi",
+        "msg", "checki", "xlati",
+        "assignl", "varclass",
+        "lstfld", "lstgrp", "lstcol",
+        "cmdtbl", "cmd",
+        "ab", "abc", "pdc",
+        "area", "region",
+    ))
+
     def close(self):
         """Flush at end-of-input. DTL routinely omits end tags, so a panel can
         reach EOF with its title still being captured (a title-only panel, e.g.
@@ -2137,74 +2241,9 @@ class _DTLParser(HTMLParser):
         # element's own text is the prompt (a convenient shorthand).
         content = self._dtafldd if isinstance(self._dtafldd, str) else "".join(self._chars)
         a = self._attrs
-        if tag == "li":
-            self._emit_listitem(a, content, runs)
-        elif tag in ("dt", "dd", "pt", "pd"):
-            self._emit_defitem(tag, a, content)
-        elif tag in ("dtseg", "ptseg"):
-            self._emit_dtseg(tag, content)
-        elif tag in ("dthd", "ddhd"):
-            self._emit_defhead(tag, a, content)
-        elif tag in ("dldiv", "pldiv"):
-            self._emit_listdiv(a, content)
-        elif tag == "divider":
-            self._emit_divider(a, content, runs)
-        elif tag == "textseg":
-            if self._textline is not None:
-                seg = " ".join(content.split())
-                width = self._opt_int(a.get("width"))
-                if width:                     # WIDTH reserves space for the segment
-                    seg = seg[:width].ljust(width)
-                self._textline.append((seg, str(a.get("expand", "")).strip().lower()))
-        elif tag in ("lines", "xmp"):
-            # <xmp> (example) is preformatted like <lines>: authored line breaks
-            # and interior spacing are significant.
-            self._emit_lines(a, content)
-        elif tag == "lstgrp":
-            if self._lstgrp is not None:
-                self._lstgrp["heading"] = " ".join(content.split())
-        elif tag == "lstcol":
-            self._add_lstcol(a, content)
-        elif tag in ("note", "nt"):
-            self._emit_note(tag, a, content)
-        elif tag in _HEADING_TAGS:
-            self._emit_heading(tag, a, content, runs=runs)
-        elif tag == "grphdr":
-            self._emit_grphdr(a, content, runs=runs)
-        elif tag in _TEXT_TAGS:
-            self._emit_info(a, content, tag, runs=runs)
-        elif tag == "dtafld":
-            # A <dtafld> row is prompt + entry + description. The inline text is
-            # the prompt and a nested <dtafldd> is the trailing description; but
-            # when the field has *only* a <dtafldd> (no inline text), it stands in
-            # as the prompt (the shorthand the bundled panels use).
-            inline = "".join(self._chars)
-            dtafldd = self._dtafldd if isinstance(self._dtafldd, str) else None
-            if dtafldd is not None and inline.strip():
-                prompt, description = inline, dtafldd
-            else:
-                prompt, description = content, None
-            self._emit_dtafld(a, prompt, description)
-        elif tag == "cmdarea":
-            self._emit_cmdarea(a, content)
-        elif tag == "choice":
-            self._emit_choice(a, content)
-        elif tag == "chdiv":
-            self._emit_chdiv(a, content)
-        elif tag == "msg":
-            msgid = a.get("msgid")
-            if not isinstance(msgid, str):
-                # A minimized msgid (present, value None) is not an id (#373).
-                raise DTLError("<msg> missing required attribute 'msgid'")
-            mid = msgid.upper()
-            self.messages[mid] = content.strip()
-            self._msg_attrs[mid] = self._message_attrs(a)
-        elif tag == "checki":
-            self._emit_checki(a, content)
-        elif tag == "xlati":
-            self._emit_xlati(a, content)
-        elif tag == "figcap":
-            self._store_figcap(content)
+        handler = self._EMIT_HANDLERS.get(tag)
+        if handler is not None:
+            handler(self, tag, a, content, runs)
         if horiz:
             self._flow_horiz(box, start_idx)
         # A <ps> phrase inside this element makes its row point-and-shoot: map the
@@ -2228,42 +2267,14 @@ class _DTLParser(HTMLParser):
             # opened a skip block with no content; close it so the following markup
             # is not swallowed. #119.
             self._close_skip()
-        elif tag in _CONTENT_TAGS:
-            self.handle_endtag(tag)
-        elif tag in ("ul", "ol", "sl", "dl", "parml", "notel"):  # empty list; pop it
-            self.handle_endtag(tag)
-        elif tag == "dtafldd":  # empty prompt
+        elif tag in self._STARTEND_CLOSE_TAGS:
             self.handle_endtag(tag)
         elif tag == "selfld":  # a self-closing selfld has no choices; close it
             self._selfld = None
-        elif tag == "keyl":  # a self-closing keylist has no items; close it
-            self.handle_endtag(tag)
-        elif tag == "keyi":  # a self-closing key item has no FKA-text; close it
-            self.handle_endtag(tag)
-        elif tag == "msg":  # a self-closing msg has empty text
-            self.handle_endtag(tag)
-        elif tag == "checki":  # a self-closing checki carries params in attrs
-            self.handle_endtag(tag)
-        elif tag == "xlati":  # a self-closing xlati (no external text)
-            self.handle_endtag(tag)
-        elif tag == "assignl":  # a self-closing (empty) assignment list; close it
-            self.handle_endtag(tag)
-        elif tag == "varclass":  # a self-closing varclass has no checks; close it
-            self.handle_endtag(tag)
-        elif tag in ("lstfld", "lstgrp", "lstcol"):  # self-closing list elements
-            self.handle_endtag(tag)
         elif tag == "varlist":  # a self-closing varlist declares nothing; close it
             self._in_varlist = False
         elif tag == "msgmbr":  # a self-closing msgmbr declares nothing; close it
             self._in_msgmbr = False
-        elif tag == "cmdtbl":  # a self-closing command table is empty; close it
-            self.handle_endtag(tag)
-        elif tag == "cmd":  # a self-closing cmd (action only via cmdact); close it
-            self.handle_endtag(tag)
-        elif tag in ("ab", "abc", "pdc"):  # self-closing action-bar elements
-            self.handle_endtag(tag)
-        elif tag in ("area", "region"):  # a self-closing flow box has no content
-            self.handle_endtag(tag)
 
     # ── element → model ──────────────────────────────────────────────────────
 
