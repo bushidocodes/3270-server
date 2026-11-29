@@ -233,7 +233,7 @@ def _balanced_parens(s, open_idx):
 
 # DTL COLOR / BGCOLOR / HILITE attribute values → the screen model's enums. These
 # are real DTL attributes (COLOR=WHITE|RED|BLUE|GREEN|PINK|YELLOW|TURQ|%var,
-# HILITE=USCORE|BLINK|REVERSE) carried by the CUA element tags that accept them
+# HILITE=USCORE|BLINK|REVERSE|INTENSE) carried by the CUA element tags that accept them
 # (<dtafld>, <selfld>, <lstcol>, <hp>, <note>/<notel>/<nt>, <attr>), plus
 # BGCOLOR on those same tags. The extra COLOR names are the rest of the 16-color
 # host palette (neutral/black through true white). Colour is emitted only to
@@ -270,6 +270,11 @@ _HIGHLIGHTS = {
     "uscore": Highlight.UNDERSCORE,
     "blink": Highlight.BLINK,
     "reverse": Highlight.REVERSE,
+    # Extended highlight intensify (SA/SFE 0x41 = 0xF8). INTENS is the
+    # documented alias of INTENSE. It is the HILITE value, not the INTENS=
+    # field-intensity attribute (HIGH/LOW/NON), which still splits a line.
+    "intense": Highlight.INTENSIFY,
+    "intens": Highlight.INTENSIFY,
     # tolerated aliases
     "underscore": Highlight.UNDERSCORE,
     "rvideo": Highlight.REVERSE,
@@ -2671,7 +2676,7 @@ class _DTLParser(HTMLParser):
 
     def _emit_flow_lines(self, text, row, col, ctx, marker=None, marker_col=None,
                          role=None, intensity=DisplayIntensity.NORMAL, offset=0,
-                         background=None):
+                         background=None, highlight=None):
         """Word-wrap ``text`` and emit it as protected lines from ``row`` at
         ``col`` (hanging indent for continuations). Optionally place a ``marker``
         (bullet/number) on the first line. ``offset`` indents the second and all
@@ -2683,7 +2688,8 @@ class _DTLParser(HTMLParser):
                                  role=role))
         for i, ln in enumerate(lines):
             self.screen.add(Text(row + i, col + (offset if i else 0), ln,
-                                 intensity, role=role, background=background))
+                                 intensity, role=role, background=background,
+                                 highlight=highlight))
         if ctx is not None:
             ctx["row"] = row + len(lines)
 
@@ -3897,8 +3903,12 @@ class _DTLParser(HTMLParser):
                 # dropped; a run with no background stays a 3-tuple.
                 self._emit_flow_runs(_sa_runs(runs), row, col, ctx, role)
             return
+        # A <warning> line blinks. Logon and menu error lines stay plain:
+        # attention() (#412) paints their blink, and setting it here too
+        # would put the highlight on the field twice.
         self._emit_flow_lines(text, row, col, ctx, role=role, intensity=emph,
-                              offset=p_offset, background=whole_bg)
+                              offset=p_offset, background=whole_bg,
+                              highlight=Highlight.BLINK if tag == "warning" else None)
         # A TOPINST is followed by a blank line (COMPACT suppresses it).
         if tag == "topinst" and ctx is not None and not _bool_attr(a, "compact"):
             ctx["row"] += 1

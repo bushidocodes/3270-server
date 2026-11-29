@@ -1695,6 +1695,40 @@ def test_s3270_popup_overlays_the_menu_and_pf3_dismisses():
     assert graphic != -1 and write_at != -1 and write_at > erase_at, trace[-2000:]
 
 
+def test_s3270_intensify_blink_and_charset_run():
+    """Intensify, a blinking alarm line, and an APL character-set run.
+
+    One screen, one basic connection, no AID and no pause: Output, Ascii,
+    Quit. The trace must carry highlight 0xF8, highlight blink, and
+    ``28 43 F1`` … ``28 43 00``. The text after the line-drawing run is still
+    EBCDIC, so the APL set did not bleed. Skipped when no emulator is
+    installed.
+    """
+    _require_emulator()
+    from screen import Screen, Text, Color, Highlight, Line, charset_run
+
+    bar = bytes([Line.HORIZONTAL.value]) * 4
+    scr = (Screen()
+           .add(Text(1, 1, "INTENSE", highlight=Highlight.INTENSIFY,
+                     color=Color.YELLOW))
+           .add(Text(2, 1, "ALARM", highlight=Highlight.BLINK, color=Color.RED))
+           .add(Text.rich(3, 1, [charset_run(bar), (" AFTER", None)]))
+           .add(Text(4, 1, "PLAIN")))
+    port = _serve_one_screen(scr.render(color=True))
+    out, trace = _drive_traced(port, [
+        "Wait(3,Output)",
+        "Ascii()",
+        "Quit()",
+    ], model="3279-2-E", basic=True)
+    assert "Data stream error" not in trace
+    flat = "".join(trace.lower().split())
+    assert "41f8" in flat, trace[-2000:]
+    assert "41f1" in flat, trace[-2000:]
+    assert "2843f1" in flat and "284300" in flat, trace[-2000:]
+    assert "INTENSE" in out and "ALARM" in out, out[-1500:]
+    assert "AFTER" in out and "PLAIN" in out, out[-1500:]
+
+
 def test_s3270_oversize_fit_panel_keeps_the_type_string_canvas():
     """An -oversize usable area past the cap does not crash the render.
 

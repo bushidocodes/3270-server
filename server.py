@@ -51,6 +51,7 @@ from ds3270 import (  # noqa: F401  (re-exported)
 from structured_fields import (  # noqa: F401  (re-exported)
     CP_AM_12_14BIT,
     CP_UOM_CELLS,
+    CS_APL,
     CS_BASE,
     ER_ALTERNATE,
     ER_DEFAULT,

@@ -230,6 +230,7 @@ LPS_VECTOR = 0x08            # vector (outline) form
 # LCID names for the characters that follow it (GA23-0059 extended field/char attrs).
 XA_CHARSET = 0x43
 CS_BASE = 0x00               # LCID of the base (default EBCDIC) character set
+CS_APL = 0xF1                # APL / line-drawing set (CP310); SA 0x43 selects it
 
 
 def load_programmed_symbols(lcid: int, start_code: int, rws: int = 0,

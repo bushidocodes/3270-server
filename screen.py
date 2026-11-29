@@ -37,6 +37,7 @@ from ds3270 import (
     write_control_character,
     to_ebcdic,
 )
+from structured_fields import CS_APL, CS_BASE, select_char_set
 
 
 def _display(text: str, code_page: str = None) -> bytes:
@@ -127,11 +128,16 @@ class Color(Enum):
 
 
 class Highlight(Enum):
-    """3270 extended highlighting (attribute type 0x41)."""
+    """3270 extended highlighting (attribute type 0x41).
+
+    ``INTENSIFY`` (``0xF8``) is the extended highlight DTL spells
+    ``HILITE=INTENSE``. It is not the basic field intensity (HIGH / LOW / NON).
+    """
     DEFAULT = 0x00
     BLINK = 0xF1
     REVERSE = 0xF2
     UNDERSCORE = 0xF4
+    INTENSIFY = 0xF8
 
 
 class Outline(Enum):
@@ -294,6 +300,23 @@ def emit_modify_field(buf: bytearray, row: int, col: int, cols: int = 80, *,
     ))
 
 
+def charset_run(codes, *, color=None, highlight=None, background=None,
+                lcid=CS_APL):
+    """One :meth:`Text.rich` run drawn from character set ``lcid``.
+
+    ``codes`` is a :class:`Line` code point or a ``bytes`` of them (the APL /
+    line-drawing set, CP310). On a colour render the run is
+    ``28 43 <lcid>`` + those bytes + ``28 43 00``, so the set does not bleed
+    into the next run or the next field. A mono render emits no SA. The
+    default ``lcid`` is :data:`structured_fields.CS_APL` (``0xF1``).
+    """
+    if isinstance(codes, int):
+        raw = bytes([codes & 0xFF])
+    else:
+        raw = bytes(codes)
+    return (raw.decode("latin-1"), color, highlight, background, lcid & 0xFF)
+
+
 def _emit_attr_runs(buf: bytearray, runs, base_color: Optional[Color],
                     base_highlight: Optional[Highlight],
                     code_page: str = None, *,
@@ -305,14 +328,17 @@ def _emit_attr_runs(buf: bytearray, runs, base_color: Optional[Color],
     field's base attribute, so a plain run re-asserts the base — that is how the
     text returns to normal after an emphasised phrase. A 4th element, when
     present, is that run's background; otherwise the field's background is used.
+    A 5th element is a character-set LCID (:func:`charset_run`): the run's
+    bytes are taken from that set, then the base set is restored.
 
     An SA order sets the *current character attribute* for every character
     stored after it in the whole write — SBA/SF/SFE do not clear it — so after
     the last run each attribute that was left non-default is reset to 0x00
     ("use the field attribute"), as ISPF does. Otherwise the last run's colour
-    would bleed into every item rendered after this one (#345). Background is
-    emitted only when one is set, so a run list with no background stays
-    byte-for-byte the foreground/highlight stream.
+    would bleed into every item rendered after this one (#345). A character
+    set is reset to the base set (``0x00``) before the next run for the same
+    reason. Background is emitted only when one is set, so a run list with no
+    background stays byte-for-byte the foreground/highlight stream.
     """
     last_fg = last_hl = last_bg = 0x00
     saw_bg = False
@@ -342,7 +368,15 @@ def _emit_attr_runs(buf: bytearray, runs, base_color: Optional[Color],
             buf.append(SA)
             buf.append(XA_BACKGROUND)
             buf.append(last_bg)
-        buf.extend(_display(text, code_page))
+        # A line-drawing run selects the APL set for its raw code points, then
+        # restores the base set before the next character (#411, #345).
+        charset = run[4] if len(run) > 4 and run[4] is not None else None
+        if charset:
+            buf.extend(select_char_set(charset))
+            buf.extend(text.encode("latin-1"))
+            buf.extend(select_char_set(CS_BASE))
+        else:
+            buf.extend(_display(text, code_page))
     if last_fg != 0x00:
         buf.append(SA)
         buf.append(XA_FOREGROUND)
@@ -644,22 +678,31 @@ class Text:
              role=None, color=None, highlight=None, background=None) -> "Text":
         """Build a single protected field whose text is coloured in segments.
 
-        ``runs`` is a list of ``(text, color)``, ``(text, color, highlight)`` or
-        ``(text, color, highlight, background)``; a ``None`` colour/highlight
-        uses the field's base attribute. The field's ``text`` is the
-        concatenation, so on a mono terminal it renders exactly like a plain
-        :class:`Text` of that string. A run background is kept only when set,
-        so a phrase with no background stays a 3-tuple.
+        ``runs`` is a list of ``(text, color)``, ``(text, color, highlight)``,
+        ``(text, color, highlight, background)`` or a :func:`charset_run`; a
+        ``None`` colour/highlight uses the field's base attribute. The field's
+        ``text`` is the concatenation, so on a mono terminal it renders exactly
+        like a plain :class:`Text` of that string (no SA). A run background is
+        kept only when set, so a phrase with no background stays a 3-tuple. A
+        character set is kept as a 5th element.
         """
         norm = []
+        parts = []
         for r in runs:
+            text = r[0]
+            if isinstance(text, (bytes, bytearray)):
+                text = bytes(text).decode("latin-1")
             hilite = r[2] if len(r) > 2 else None
             bg = r[3] if len(r) > 3 else None
-            if bg is not None:
-                norm.append((r[0], r[1], hilite, bg))
+            charset = r[4] if len(r) > 4 else None
+            if charset is not None:
+                norm.append((text, r[1], hilite, bg, charset))
+            elif bg is not None:
+                norm.append((text, r[1], hilite, bg))
             else:
-                norm.append((r[0], r[1], hilite))
-        return cls(row, col, "".join(r[0] for r in norm), intensity=intensity,
+                norm.append((text, r[1], hilite))
+            parts.append(text)
+        return cls(row, col, "".join(parts), intensity=intensity,
                    role=role, color=color, highlight=highlight,
                    background=background, runs=norm)
 
