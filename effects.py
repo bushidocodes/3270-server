@@ -9,6 +9,12 @@ erases the cells a figure occupied and draws it at a new buffer address.
 
 ``demo_frames`` is the short sequence the session plays on the effects panel.
 The primitives return screen items. They do not add DTL tags.
+
+``wipe``, ``scroll``, and ``dissolve`` return a few partial-Write frames (row
+fills, compacted to RA) and then the destination screen, for
+:func:`session.play_frames`. ``page_flip`` is an instant cut: Erase/Write
+Alternate on a model 3/4/5 alternate size, or a normal Erase/Write on model 2.
+Bundled panels stay on the 24x80 default space.
 """
 from screen import (
     Color,
@@ -196,3 +202,149 @@ def demo_frames(screen, *, color=False, session=None, bgcolor=None):
                 color=Color.WHITE if color else None)],
           **kw)
     return frames
+
+
+def _bands(depth, steps, direction):
+    """Split ``depth`` rows into ``steps`` contiguous bands, top to bottom.
+
+    ``direction`` ``up`` reverses the order so the bottom band is first. A
+    step count past the row count is one band per row.
+    """
+    if depth < 1:
+        raise ValueError("transition needs a screen with rows")
+    if steps < 1:
+        raise ValueError("transition needs at least one step")
+    if direction not in ("down", "up"):
+        raise ValueError("direction must be 'down' or 'up'")
+    steps = min(int(steps), depth)
+    base, extra = divmod(depth, steps)
+    bands, row = [], 0
+    for i in range(steps):
+        count = base + (1 if i < extra else 0)
+        bands.append(range(row, row + count))
+        row += count
+    if direction == "up":
+        bands.reverse()
+    return bands
+
+
+def _row_fill(rows, cols, char):
+    """One protected field per row, filling every cell after the attribute.
+
+    A run of five or more of ``char`` compacts to RA when the field is rendered.
+    """
+    if cols < 2:
+        raise ValueError("transition needs a screen at least 2 columns wide")
+    return [Text(row, 0, char * (cols - 1)) for row in rows]
+
+
+def _transition(screen, dest, groups, *, color, session, bgcolor):
+    """One locked partial Write per group, then ``dest`` as a full screen.
+
+    The last record is ``dest.render()``: Erase/Write, or Erase/Write Alternate
+    when ``dest.alternate`` is set. Its WCC restores the keyboard.
+    :func:`session.play_frames` keeps that bit on the last frame and clears it
+    on every earlier one.
+    """
+    frames = [
+        screen.render_partial(
+            items, color=color, session=session, bgcolor=bgcolor,
+            keyboard_restore=False)
+        for items in groups if items
+    ]
+    frames.append(dest.render(color=color, session=session, bgcolor=bgcolor))
+    return frames
+
+
+def wipe(screen, dest, *, steps=4, fill=" ", direction="down",
+         color=False, session=None, bgcolor=None):
+    """Blank ``screen`` in bands of RA fills, then show ``dest``.
+
+    Each band is one plain Write. ``down`` covers rows from the top; ``up``
+    from the bottom. The last record is the destination screen.
+    """
+    if len(fill) != 1:
+        raise ValueError("wipe fill must be a single character")
+    groups = [_row_fill(band, screen.width, fill)
+              for band in _bands(screen.depth, steps, direction)]
+    return _transition(screen, dest, groups, color=color, session=session,
+                       bgcolor=bgcolor)
+
+
+def _scroll_band(dest, rows, cols):
+    """Destination items on ``rows``, with a space fill on rows that have none."""
+    wanted = set(rows)
+    found = set()
+    items = []
+    for item in dest.items:
+        row = getattr(item, "row", None)
+        if row in wanted:
+            items.append(item)
+            found.add(row)
+    blanks = [row for row in rows if row not in found]
+    return _row_fill(blanks, cols, " ") + items
+
+
+def scroll(screen, dest, *, steps=4, direction="up",
+           color=False, session=None, bgcolor=None):
+    """Reveal ``dest`` one band of rows at a time, then show it whole.
+
+    ``up`` brings the bottom rows in first; ``down`` the top. A row the
+    destination leaves empty is an RA space fill, so each band is a Write
+    even when that slice of ``dest`` has no items. The last record is the
+    full destination screen.
+    """
+    groups = [_scroll_band(dest, band, screen.width)
+              for band in _bands(screen.depth, steps, direction)]
+    return _transition(screen, dest, groups, color=color, session=session,
+                       bgcolor=bgcolor)
+
+
+def dissolve(screen, dest, *, passes=2, fill=" ",
+             color=False, session=None, bgcolor=None):
+    """Blank interleaved rows with RA fills, then show ``dest``.
+
+    Pass 0 fills rows 0, ``passes``, …; pass 1 fills the next residue, and so
+    on. The last record is the destination screen.
+    """
+    if passes < 1:
+        raise ValueError("dissolve needs at least one pass")
+    if len(fill) != 1:
+        raise ValueError("dissolve fill must be a single character")
+    depth = screen.depth
+    if depth < 1:
+        raise ValueError("transition needs a screen with rows")
+    passes = min(int(passes), depth)
+    groups = [_row_fill(range(p, depth, passes), screen.width, fill)
+              for p in range(passes)]
+    return _transition(screen, dest, groups, color=color, session=session,
+                       bgcolor=bgcolor)
+
+
+def _flip_geometry(model):
+    """``(rows, cols, alternate)`` for an instant cut.
+
+    Models 3/4/5 report a larger alternate size (the same numbers as
+    ``server._MODEL_DIMENSIONS``). Model 2's alternate equals the 24x80
+    default, so the cut stays a normal Erase/Write. ``None`` is model 2.
+    """
+    if model is None:
+        return 24, 80, False
+    if (model.alt_rows > model.default_rows
+            or model.alt_cols > model.default_cols):
+        return model.alt_rows, model.alt_cols, True
+    return model.default_rows, model.default_cols, False
+
+
+def page_flip(screen, model=None, *, color=False, session=None, bgcolor=None):
+    """Render ``screen`` on the model's presentation space and return the record.
+
+    A larger alternate size selects Erase/Write Alternate and sizes buffer
+    addresses by that geometry (``screen.width`` / ``screen.depth`` /
+    ``screen.alternate`` are updated to match). Model 2 degrades to Erase/Write
+    on the 24x80 default space. The WCC restores the keyboard: this is one
+    screen, not an intermediate frame.
+    """
+    rows, cols, alternate = _flip_geometry(model)
+    screen.width, screen.depth, screen.alternate = cols, rows, alternate
+    return screen.render(color=color, session=session, bgcolor=bgcolor)

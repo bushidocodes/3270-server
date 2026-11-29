@@ -1258,6 +1258,51 @@ def _serve_animation(frames, fps):
     return port, thread, errors
 
 
+def _serve_built(build):
+    """Negotiate one client and send ``build(model)`` as its only screen.
+
+    The record is built from the terminal type the emulator just negotiated, so
+    a page flip can choose Erase/Write or Erase/Write Alternate from the real
+    model. The socket stays open until the client quits, same as an animation.
+    Returns ``(port, thread, errors)``.
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    errors = []
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            model, _ = server.tn3270_negotiate(conn)
+            sock = conn
+            if model.tn3270e:
+                sock = server.TN3270EStream(
+                    conn, responses=model.tn3270e_responses,
+                    sysreq=model.tn3270e_sysreq,
+                    bind_image=model.tn3270e_bind_image,
+                    contention=model.tn3270e_contention)
+                if model.tn3270e_bind_image:
+                    sock.send_bind()
+            server.SocketTransport(sock).send(build(model))
+            sock.settimeout(15)
+            try:
+                while sock.recv(4096):
+                    pass
+            except OSError:
+                pass
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            srv.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return port, thread, errors
+
+
 def _action_results(out):
     """``(data_text, status_line, outcome)`` for each s3270 action.
 
@@ -1397,3 +1442,125 @@ def test_s3270_effects_demo_renders_and_unlocks():
     assert trace.find("Keyboard unlock(do_reset)", done) != -1, trace[done:done + 800]
     assert trace.rfind("GraphicEscape", lock, done) != -1, trace[-2500:]
     assert trace.rfind("RepeatToAddress", lock, done) != -1, trace[-2500:]
+
+
+def _drive_transition(frames):
+    """Play ``frames`` after one Enter and return ``(output, trace, errors)``."""
+    port, thread, errors = _serve_animation(frames, fps=10)
+    out, trace = _drive_traced(port, [
+        "Wait(15,InputField)",
+        "Enter()",
+        "Wait(3,Unlock)",
+        "Ascii()",
+        "Quit()",
+    ])
+    thread.join(5)
+    return out, trace, errors
+
+
+def _assert_transition_unlocked(out, trace, errors, marker):
+    """The sequence was more than one Write and the destination restored the keyboard."""
+    assert not errors, errors
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+    assert "Data stream error" not in trace
+
+    results = _action_results(out)
+    screens = [text for text, _status, outcome in results if marker in text]
+    assert screens, out[-2000:]
+    assert "READY" not in screens[-1], screens[-1]
+
+    lock = trace.find("Keyboard lock(key_AID)")
+    restore = trace.find("< EraseWrite(reset,restore,resetMDT)", lock)
+    assert lock != -1 and restore != -1, trace[-2500:]
+    window = trace[lock:restore]
+    # The curtain is plain Writes. The destination Erase/Write is what unlocks.
+    assert window.count("< Write(reset)") >= 2, window[-1500:]
+    assert "< Write(reset,restore)" not in window
+    assert "Keyboard unlock(do_reset)" not in window
+    assert trace.find("Keyboard unlock(do_reset)", restore) != -1, trace[restore:restore + 800]
+    assert "RepeatToAddress" in window, window[-1500:]
+
+
+def test_s3270_wipe_ends_on_the_destination_unlocked():
+    """A wipe sends several Writes, then the destination, and unlocks the keyboard.
+
+    Enter locks the keyboard. The row fills leave it locked; the destination
+    Erase/Write restores it, and Ascii() is that screen. Skipped when no
+    s3270/ws3270 is installed, same as the other smoke tests.
+    """
+    _require_emulator()
+    from effects import wipe
+    from screen import Screen, Text
+
+    dest = Screen().add(Text(2, 1, "DESTINATION")).add(Text(4, 1, "ARRIVED"))
+    out, trace, errors = _drive_transition(wipe(Screen(), dest, steps=4, fill="#"))
+    _assert_transition_unlocked(out, trace, errors, "DESTINATION")
+    assert "ARRIVED" in out, out[-1500:]
+
+
+def test_s3270_scroll_ends_on_the_destination_unlocked():
+    """A scroll is more than one Write and ends on the destination, unlocked.
+
+    Same keyboard contract as a wipe: the revealed rows are plain Writes, and
+    the last record is the destination Erase/Write. Skipped when no emulator
+    is installed.
+    """
+    _require_emulator()
+    from effects import scroll
+    from screen import Screen, Text
+
+    dest = Screen().add(Text(2, 1, "SCROLLED")).add(Text(20, 1, "TAIL"))
+    out, trace, errors = _drive_transition(scroll(Screen(), dest, steps=4))
+    _assert_transition_unlocked(out, trace, errors, "SCROLLED")
+    assert "TAIL" in out, out[-1500:]
+
+
+def _flip_scene(model):
+    from effects import page_flip
+    from screen import Screen, Text
+
+    scene = Screen().add(Text(1, 1, "FLIPPED")).add(Text(30, 1, "ROW30"))
+    return page_flip(scene, model)
+
+
+def test_s3270_page_flip_uses_ewa_on_model_3():
+    """A model-3 page flip is Erase/Write Alternate and shows a row past 24.
+
+    Row 30 exists only on the 32-row alternate space. The trace command is
+    EraseWriteAlternate, and Ascii() contains that row. Skipped when no
+    emulator is installed.
+    """
+    _require_emulator()
+    port, thread, errors = _serve_built(_flip_scene)
+    out, trace = _drive_traced(port, [
+        "Wait(5,Output)",
+        "Ascii()",
+        "Quit()",
+    ], model="3")
+    thread.join(5)
+    assert not errors, errors
+    assert "Data stream error" not in trace
+    assert "FLIPPED" in out and "ROW30" in out, out[-2000:]
+    assert "< EraseWriteAlternate(reset,restore,resetMDT)" in trace, trace[-2000:]
+
+
+def test_s3270_page_flip_on_model_2_is_erase_write():
+    """Model 2 has no larger alternate, so the page flip is a normal Erase/Write.
+
+    The row that only fits on a model-3 screen is not sent, and the trace has
+    no EraseWriteAlternate. Skipped when no emulator is installed.
+    """
+    _require_emulator()
+    port, thread, errors = _serve_built(_flip_scene)
+    out, trace = _drive_traced(port, [
+        "Wait(5,Output)",
+        "Ascii()",
+        "Quit()",
+    ], model="2")
+    thread.join(5)
+    assert not errors, errors
+    assert "Data stream error" not in trace
+    assert "FLIPPED" in out, out[-2000:]
+    assert "ROW30" not in out
+    assert "EraseWriteAlternate" not in trace
+    assert "< EraseWrite(reset,restore,resetMDT)" in trace, trace[-2000:]
