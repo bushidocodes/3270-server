@@ -7,6 +7,7 @@ server detects this and serves a minimal ASCII TSO ``READY`` command loop
 with a non-3270 client and confirm the banner, the commands, and that a genuine
 3270 client is *not* misrouted into NVT.
 """
+import logging
 import socket
 import threading
 
@@ -203,19 +204,23 @@ class _ScriptedSocket:
         return chunk
 
 
-def test_nvt_closes_when_newline_free_input_exceeds_buffer_cap(capsys):
+def test_nvt_closes_when_newline_free_input_exceeds_buffer_cap(caplog):
     """A client that streams bytes with no newline must not grow the NVT
     accumulator without bound (#374). Once the buffer passes MAX_BUFFER_SIZE
     the session logs and returns, and does not go on to run a command that
     arrives only after the flood."""
     flood = b"A" * (server.MAX_BUFFER_SIZE + 4096)
     sock = _ScriptedSocket(flood + b"\nTIME\r\n")
+    caplog.set_level(logging.WARNING, logger="tn3270.server")
     server.run_nvt_session(sock)
     # The loop reads at most one extra recv (1024) past the cap, matching the
     # 3270 framing paths, then stops — it must not drain the rest of the flood.
     assert sock.read <= server.MAX_BUFFER_SIZE + 1024
     assert b"IKJ56650I" not in sock.sent
-    assert (
-        f"WARNING: client buffer exceeded {server.MAX_BUFFER_SIZE} bytes; "
-        "closing connection"
-    ) in capsys.readouterr().out
+    assert any(
+        r.levelno == logging.WARNING and r.getMessage() == (
+            f"WARNING: client buffer exceeded {server.MAX_BUFFER_SIZE} bytes; "
+            "closing connection"
+        )
+        for r in caplog.records
+    )

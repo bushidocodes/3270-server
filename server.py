@@ -1,10 +1,16 @@
 import functools
+import logging
 import os
 import socket
 import ssl
 import binascii
 import threading
 from dataclasses import dataclass, replace
+
+# Diagnostics. Hex dumps of records are DEBUG so a normal run stays quiet;
+# connection lifecycle is INFO; buffer-cap and retransmit give-up are WARNING.
+# ``main`` installs a handler — importing this module does not configure logging.
+logger = logging.getLogger("tn3270.server")
 
 # The pure 3270 codec primitives (order constants, coded-address packing and
 # unpacking, the inbound reply parser, field-attribute/WCC encoding, EBCDIC
@@ -321,17 +327,18 @@ class TN3270EStream:
         code = payload[5] if len(payload) >= 6 else None
         self.last_response = (seq, positive, code)
         kind = "positive" if positive else "negative"
-        print(f"TN3270E {kind} response for seq {seq}"
-              + (f", code {hex(code)}" if code is not None else ""))
+        logger.debug(f"TN3270E {kind} response for seq {seq}"
+                     + (f", code {hex(code)}" if code is not None else ""))
 
         entry = self._pending.pop(seq, None) if seq is not None else None
         if positive or entry is None:
             return   # acknowledged, or an unknown/already-recovered sequence
         data, retries = entry
         if retries >= _RESPONSE_MAX_RETRIES:
-            print(f"TN3270E: giving up on seq {seq} after {retries} retransmit(s)")
+            logger.warning(
+                f"TN3270E: giving up on seq {seq} after {retries} retransmit(s)")
             return
-        print(f"TN3270E: retransmitting seq {seq} (attempt {retries + 1})")
+        logger.info(f"TN3270E: retransmitting seq {seq} (attempt {retries + 1})")
         self._send_3270(data, retries + 1)
 
     def next_event(self):
@@ -411,7 +418,8 @@ class TN3270EStream:
                 del buf[:i + 2]                  # a standalone command (AO/IP/…)
                 return ("cmd", c)
             if len(buf) > MAX_BUFFER_SIZE:
-                print(f"WARNING: client buffer exceeded {MAX_BUFFER_SIZE} bytes; closing connection")
+                logger.warning("WARNING: client buffer exceeded %s bytes; closing connection",
+                               MAX_BUFFER_SIZE)
                 return None
             chunk = self._sock.recv(1024)
             if not chunk:
@@ -597,7 +605,7 @@ def request_reply_mode(client_socket, model: "TerminalModel",
         return model
     record = _iac_escape(set_reply_mode(mode, attrs)) + bytes([IAC, EOR])
     try:
-        print("TX:", binascii.hexlify(record))
+        logger.debug("TX: %s", binascii.hexlify(record))
         client_socket.sendall(record)
     except OSError:
         return model
@@ -755,7 +763,7 @@ def query_terminal(client_socket, model: "TerminalModel") -> "TerminalModel":
     # with IAC EOR the way every outbound screen is.
     query = _iac_escape(read_partition_query_list()) + bytes([IAC, EOR])
     try:
-        print("TX:", binascii.hexlify(query))
+        logger.debug("TX: %s", binascii.hexlify(query))
         client_socket.settimeout(QUERY_REPLY_TIMEOUT)
         client_socket.sendall(query)
         record = read_record(client_socket)
@@ -766,8 +774,8 @@ def query_terminal(client_socket, model: "TerminalModel") -> "TerminalModel":
     caps = parse_query_reply(record)
     base_cgcsgid = ("0x{:08x}".format(caps["base_cgcsgid"])
                     if caps["base_cgcsgid"] is not None else None)
-    print("Query Reply: qcodes={}, usable={}x{}, color={}, highlight={}, "
-          "charsets={}, reply_modes={}, ge={}, dbcs={}, base_cgcsgid={}".format(
+    logger.info("Query Reply: qcodes={}, usable={}x{}, color={}, highlight={}, "
+                "charsets={}, reply_modes={}, ge={}, dbcs={}, base_cgcsgid={}".format(
               sorted(hex(q) for q in caps["qcodes"]),
               caps["usable_cols"], caps["usable_rows"],
               caps["color"], caps["highlight"],
@@ -785,8 +793,8 @@ def query_terminal(client_socket, model: "TerminalModel") -> "TerminalModel":
             # 4032-4095 cells, put a raw IAC on the wire). Keep the type-string
             # geometry — the largest model size we know the terminal supports —
             # so the session stays alive on a screen we can actually address.
-            print("Query Reply: usable area {}x{} exceeds 12-bit addressing "
-                  "({} > {} cells) — keeping {}x{}".format(
+            logger.warning("Query Reply: usable area {}x{} exceeds 12-bit addressing "
+                           "({} > {} cells) — keeping {}x{}".format(
                       caps["usable_cols"], caps["usable_rows"],
                       caps["usable_cols"] * caps["usable_rows"],
                       MAX_ADDRESSABLE_CELLS, model.alt_cols, model.alt_rows))
@@ -853,7 +861,8 @@ def read_record(client_socket):
                 continue
             i += 2                             # splice out a standalone command
         if len(buffer) > MAX_BUFFER_SIZE:
-            print(f"WARNING: client buffer exceeded {MAX_BUFFER_SIZE} bytes; closing connection")
+            logger.warning("WARNING: client buffer exceeded %s bytes; closing connection",
+                           MAX_BUFFER_SIZE)
             return None
         data = client_socket.recv(1024)
         if not data:
@@ -943,7 +952,7 @@ def _handle_attn(client_socket):
     (its Attn action otherwise just locks the keyboard locally), which is why we
     send a BIND-IMAGE at session start when that function is negotiated — see
     :meth:`TN3270EStream.send_bind`. A plain-TN3270 client sends IP directly."""
-    print("ATTN: redisplaying current screen")
+    logger.info("ATTN: redisplaying current screen")
     client_socket.redisplay()
 
 
@@ -957,7 +966,7 @@ def _handle_sysreq(client_socket):
     Returns :data:`_LOGOFF` if the user logged off (caller should disconnect), or
     ``None`` to resume the suspended application session.
     """
-    print("SYSREQ: entering SSCP-LU (host session) mode")
+    logger.info("SYSREQ: entering SSCP-LU (host session) mode")
     client_socket.send_sscp(
         "\r\n IKJ56700A ENTER LOGOFF, OR PRESS SYSREQ TO RETURN\r\n")
     while True:
@@ -965,13 +974,13 @@ def _handle_sysreq(client_socket):
         if ev is None:
             return _LOGOFF                    # disconnect: end the session
         if ev[0] == "sysreq":
-            print("SYSREQ: resuming application session")
+            logger.info("SYSREQ: resuming application session")
             client_socket.redisplay()
             return None
         if ev[0] == "attn":
             continue                          # ATTN is a no-op in host session
         command = _sscp_text(ev[2])           # ("record", data_type, payload)
-        print(f"SSCP-LU input: {command!r}")
+        logger.info(f"SSCP-LU input: {command!r}")
         if command.upper() == "LOGOFF":
             client_socket.send_sscp("\r\n IKJ56470I LOGOFF COMPLETE\r\n")
             client_socket.send_unbind()
@@ -983,7 +992,7 @@ def _handle_sysreq(client_socket):
 def _send_e_sb(sock, payload: bytes):
     """Send a TN3270E sub-negotiation message: IAC SB TN3270E <payload> IAC SE."""
     msg = bytes([IAC, SB, TN3270E]) + bytes(payload) + bytes([IAC, SE])
-    print("TX:", binascii.hexlify(msg))
+    logger.debug("TX: %s", binascii.hexlify(msg))
     sock.sendall(msg)
 
 
@@ -1014,7 +1023,7 @@ def tn3270_negotiate(client_socket):
     negot += bytes([IAC, DO, TN3270E])       # offer TN3270E
     negot += bytes([IAC, WILL, TERMINAL_TYPE, IAC, DO, TERMINAL_TYPE])
     negot += bytes([IAC, SB, TERMINAL_TYPE, 1, IAC, SE])
-    print("TX:", binascii.hexlify(negot))
+    logger.debug("TX: %s", binascii.hexlify(negot))
     client_socket.sendall(negot)
 
     client_socket.settimeout(60.0)
@@ -1039,7 +1048,7 @@ def tn3270_negotiate(client_socket):
         if not data:
             break
         buffer.extend(data)
-        print("RX:", binascii.hexlify(data))
+        logger.debug("RX: %s", binascii.hexlify(data))
 
         i = 0
         while i < len(buffer):
@@ -1105,7 +1114,7 @@ def tn3270_negotiate(client_socket):
                             + bytes([IAC, SE]))
                     elif sub[0] == 0:    # IS → the client's terminal type
                         term_type = sub[1:].decode(errors="ignore")
-                        print("Client terminal type:", term_type)
+                        logger.info("Client terminal type: %s", term_type)
                         got_term = True
                 elif opt == TN3270E and len(sub) >= 2:
                     got_device, got_functions, dtype, funcs = _handle_tn3270e_sb(
@@ -1120,11 +1129,11 @@ def tn3270_negotiate(client_socket):
                 i = se_pos + 2
                 continue
 
-            print("Unknown IAC command:", cmd)
+            logger.warning("Unknown IAC command: %s", cmd)
             i += 2
 
     if nvt:
-        print("Negotiation complete: line-mode (NVT) client — no 3270 framing")
+        logger.info("Negotiation complete: line-mode (NVT) client — no 3270 framing")
         return replace(parse_terminal_type(term_type), nvt=True), nvt_pending
 
     e_active = e_state == "active"
@@ -1133,9 +1142,9 @@ def tn3270_negotiate(client_socket):
         model = replace(model, tn3270e=True, tn3270e_responses=responses,
                         tn3270e_sysreq=sysreq, tn3270e_bind_image=bind_image,
                         tn3270e_contention=contention)
-    print("Negotiation complete: binary={}, eor={}, tn3270e={}, device={}".format(
+    logger.info("Negotiation complete: binary={}, eor={}, tn3270e={}, device={}".format(
         got_binary, got_eor, e_active, model.term_type))
-    print(f"Terminal model: {model.term_type} "
+    logger.info(f"Terminal model: {model.term_type} "
           f"(model {model.model}, alt {model.alt_rows}x{model.alt_cols}, "
           f"{'colour' if model.color else 'mono'}"
           f"{', extended' if model.extended else ''}"
@@ -1213,7 +1222,7 @@ def run_nvt_session(client_socket, initial=b""):
     ``LOGOFF``/``LOGOUT``/``EXIT``/``QUIT`` to disconnect; any other verb gets the
     authentic ``COMMAND xxx NOT FOUND``. Line-mode clients local-echo, so we send
     only responses and the ``READY`` prompt."""
-    print("NVT: line-mode session")
+    logger.info("NVT: line-mode session")
     client_socket.settimeout(600)
 
     def send(text):
@@ -1231,7 +1240,8 @@ def run_nvt_session(client_socket, initial=b""):
             # Same bound as the 3270 framing paths: a client that never sends a
             # newline must not grow this accumulator until the idle timeout.
             if len(buf) > MAX_BUFFER_SIZE:
-                print(f"WARNING: client buffer exceeded {MAX_BUFFER_SIZE} bytes; closing connection")
+                logger.warning("WARNING: client buffer exceeded %s bytes; closing connection",
+                               MAX_BUFFER_SIZE)
                 return
             try:
                 chunk = client_socket.recv(1024)
@@ -1365,7 +1375,7 @@ _run_selection = _socket_first(session._run_selection)
 
 
 def handle_client(client_socket, addr):
-    print(f"Connection from {addr}")
+    logger.info("Connection from %s", addr)
     model, nvt_pending = tn3270_negotiate(client_socket)
     # A line-mode (NVT/ASCII) client can't carry a 3270 data stream; serve it a
     # plain-text TSO READY session instead of a hung 3270 negotiation.
@@ -1503,13 +1513,13 @@ def _client_thread(client_socket, addr, tls_context=None, starttls=False):
                 client_socket = tls_context.wrap_socket(client_socket, server_side=True)
         handle_client(client_socket, addr)
     except _SessionLogoff:
-        print(f"Client {addr} logged off via SYSREQ")
+        logger.info("Client %s logged off via SYSREQ", addr)
     except ssl.SSLError as e:
-        print(f"TLS handshake with {addr} failed: {e}")
+        logger.error("TLS handshake with %s failed: %s", addr, e)
     except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-        print(f"Client {addr} disconnected unexpectedly")
+        logger.warning("Client %s disconnected unexpectedly", addr)
     except Exception as e:
-        print(f"Error handling client {addr}: {e}")
+        logger.error("Error handling client %s: %s", addr, e)
     finally:
         client_socket.close()
 
@@ -1533,7 +1543,7 @@ def run_tn3270_server(host="127.0.0.1", port=2323, certfile=None, keyfile=None,
             scheme = "TN3270 with negotiated START-TLS"
         else:
             scheme = "TN3270 over TLS"
-        print(f"{scheme} server listening on {host}:{port}")
+        logger.info("%s server listening on %s:%s", scheme, host, port)
         while True:
             client_socket, addr = server_socket.accept()
             threading.Thread(target=_client_thread,
@@ -1541,7 +1551,22 @@ def run_tn3270_server(host="127.0.0.1", port=2323, certfile=None, keyfile=None,
                              daemon=True).start()
 
 
-if __name__ == "__main__":
+def configure_logging(verbose=False):
+    """Send diagnostics to stderr at INFO, or DEBUG when ``verbose`` is set.
+
+    DEBUG is where the per-record hex dumps live. INFO keeps connection
+    lifecycle, negotiation results, and the other one-line session events.
+    """
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.propagate = False
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        logger.addHandler(handler)
+
+
+def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser(description="A TN3270/TN3270E TSO/ISPF server.")
@@ -1556,9 +1581,18 @@ if __name__ == "__main__":
                         default=bool(os.environ.get("TN3270_STARTTLS")),
                         help="use negotiated START-TLS (in-band upgrade) instead of "
                              "implicit TLS; requires --certfile")
-    args = parser.parse_args()
+    parser.add_argument("--verbose", action="store_true",
+                        default=bool(os.environ.get("TN3270_VERBOSE")),
+                        help="log record hex dumps (DEBUG). Default is INFO. "
+                             "Also enabled by TN3270_VERBOSE.")
+    args = parser.parse_args(argv)
     if args.starttls and not args.certfile:
         parser.error("--starttls requires --certfile")
+    configure_logging(verbose=args.verbose)
     run_tn3270_server(host=args.host, port=args.port,
                       certfile=args.certfile, keyfile=args.keyfile,
                       starttls=args.starttls)
+
+
+if __name__ == "__main__":
+    main()
