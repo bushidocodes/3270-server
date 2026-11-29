@@ -419,6 +419,32 @@ def _frame_record(buf: bytearray) -> bytes:
     return iac_escape(bytes(buf)) + bytes([IAC, EOR])
 
 
+# Commands whose second byte is a Write Control Character. Keyboard restore
+# lives in that byte (bit 0x02); patching it never touches an IAC (a WCC is
+# 0x40–0x4F), so it is safe on an already-escaped record.
+_WCC_COMMANDS = frozenset({WRITE, ERASE_WRITE, ERASE_WRITE_ALTERNATE})
+_WCC_KEYBOARD_RESTORE = 0x02
+
+
+def with_keyboard_restore(record: bytes, restore: bool) -> bytes:
+    """Return ``record`` with the WCC keyboard-restore bit set or cleared.
+
+    Intermediate animation frames pass ``restore=False`` so the terminal keeps
+    the keyboard locked; the last frame passes True. A record that does not
+    start with a WCC-bearing command is returned unchanged.
+    """
+    if len(record) < 2 or record[0] not in _WCC_COMMANDS:
+        return record
+    wcc = record[1]
+    if restore:
+        wcc |= _WCC_KEYBOARD_RESTORE
+    else:
+        wcc &= ~_WCC_KEYBOARD_RESTORE
+    if wcc == record[1]:
+        return record
+    return bytes((record[0], wcc)) + record[2:]
+
+
 def _wrap_buffer_pos(row: int, col: int, cols: int, rows: int) -> Tuple[int, int]:
     """Fold ``(row, col)`` into the circular presentation space.
 
@@ -1114,7 +1140,9 @@ class Screen:
 
     def render_partial(self, items, color: bool = None,
                        cursor_at: Optional[Tuple[int, int]] = None,
-                       session: "Optional[SessionContext]" = None) -> bytes:
+                       session: "Optional[SessionContext]" = None,
+                       keyboard_restore: bool = True,
+                       sound_alarm: Optional[bool] = None) -> bytes:
         """Render a plain **Write** (0xF1) that updates only ``items``, leaving
         the rest of the presentation space — and the modified-data tags — alone.
 
@@ -1124,16 +1152,23 @@ class Screen:
         menu redisplaying "INVALID OPTION" without clobbering the typed option).
         ``cursor_at`` optionally repositions the cursor with an ``IC`` order.
         ``session``/``color`` resolve exactly as in :meth:`render` (#352).
+
+        ``keyboard_restore`` defaults to True: the ISPF message line unlocks the
+        keyboard for the next entry. An animation frame passes False so the
+        keyboard stays locked until the last frame (#404). ``sound_alarm``
+        overrides :attr:`sound_alarm` for this record only; ``None`` keeps it.
         """
         if color is None:
             color = session.color if session is not None else False
         code_page = session.code_page if session is not None else None
+        if sound_alarm is None:
+            sound_alarm = self.sound_alarm
         buf = bytearray([WRITE])
         buf.extend(
             write_control_character(
                 reset_mdts=False,           # keep the user's modified input
-                keyboard_restore=True,      # unlock the keyboard for the next entry
-                sound_alarm=self.sound_alarm,
+                keyboard_restore=keyboard_restore,
+                sound_alarm=sound_alarm,
             )
         )
         for item in items:
@@ -1144,7 +1179,9 @@ class Screen:
             buf.append(IC)
         return _frame_record(buf)
 
-    def render_erase_input(self, cursor_at: Optional[Tuple[int, int]] = None) -> bytes:
+    def render_erase_input(self, cursor_at: Optional[Tuple[int, int]] = None,
+                           keyboard_restore: bool = True,
+                           sound_alarm: Optional[bool] = None) -> bytes:
         """Render a plain **Write** that erases every *unprotected* (input) field
         with an **EUA** order, leaving the protected text on screen intact — the
         native "clear the entry fields" operation. Pairs with :meth:`render_partial`
@@ -1153,14 +1190,18 @@ class Screen:
         Positions at the top of the buffer and issues EUA back to the top, so the
         erase wraps the whole presentation space (every unprotected field). The
         WCC resets the modified-data tags, so the cleared fields read as empty.
-        ``cursor_at`` optionally repositions the cursor.
+        ``cursor_at`` optionally repositions the cursor. ``keyboard_restore`` and
+        ``sound_alarm`` match :meth:`render_partial`: the keyboard is unlocked
+        unless an animation frame asks to keep it locked (#404).
         """
+        if sound_alarm is None:
+            sound_alarm = self.sound_alarm
         buf = bytearray([WRITE])
         buf.extend(
             write_control_character(
                 reset_mdts=True,            # the cleared fields are no longer modified
-                keyboard_restore=True,
-                sound_alarm=self.sound_alarm,
+                keyboard_restore=keyboard_restore,
+                sound_alarm=sound_alarm,
             )
         )
         _emit_sba(buf, 0, 0, self.width)   # to the top of the buffer …

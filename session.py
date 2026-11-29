@@ -8,13 +8,17 @@ actually perform at the seam, no more:
 
 - ``send(data)`` — put one fully rendered 3270 record (already IAC-escaped and
   IAC-EOR-terminated by the render layer) on the wire. Full screens and the
-  in-place partial menu-message Write both leave through this one call.
+  in-place partial menu-message Write both leave through this one call. A
+  transport may also accept ``send_data=`` so an animation can withhold the
+  TN3270E send turn until its last frame.
 - ``read_input()`` — block for the next parsed AID reply as ``(aid, fields,
   cursor)``, or ``None`` on disconnect. Everything protocol-shaped lives behind
   it: Telnet/TN3270E framing, the 3270 reply codec (ds3270.parse_3270_reply),
   RESPONSES acknowledgements, and the SYSREQ/ATTN keys. A SYSREQ-session LOGOFF
   propagates out of it as the protocol layer's session-teardown exception,
   unwinding every nested panel loop at once — this module never catches it.
+  ``drain_responses()``, when present, consumes TN3270E RESPONSE acks between
+  animation frames without reading an AID.
 
 The real transport (:class:`server.SocketTransport`) wraps the negotiated
 socket — plain, TLS-wrapped, or a TN3270EStream — and :func:`server.handle_client`
@@ -25,6 +29,7 @@ application with an in-memory fake transport instead: no sockets, no emulator
 but never ``socket``, ``ssl``, or :mod:`server`.
 """
 import binascii
+import time
 from datetime import datetime
 
 from ds3270 import (
@@ -33,7 +38,7 @@ from ds3270 import (
     aid_to_string,
     current_session,
 )
-from screen import Color, Field, Highlight, Screen, Text
+from screen import Color, Field, Highlight, Screen, Text, with_keyboard_restore
 from dtl import load_panel, load_message_member
 
 
@@ -105,6 +110,58 @@ def _send_screen(transport, screen, color: bool = None, ctx: SessionContext = No
     data = screen.render(color=color, session=ctx)
     print("TX:", binascii.hexlify(data))
     transport.send(data)
+
+
+def play_frames(transport, frames, fps=10, sleep=time.sleep):
+    """Send partial-Write frames on a timer without waiting for an AID.
+
+    ``frames`` are rendered 3270 records (Write or Erase/Write, already
+    IAC-escaped and IAC-EOR-terminated — a Write plus SBA and RA/GE patches is
+    the usual shape). Each frame is sent, then the scheduler pauses ``1/fps``
+    seconds. There is no pause and no read after the last frame: the caller
+    accepts one AID afterwards. Nothing between frames blocks on input.
+
+    The keyboard stays locked until the last frame. The WCC keyboard-restore
+    bit is cleared on every earlier record and set on the final one, whatever
+    the records were rendered with. Under TN3270E CONTENTION-RESOLUTION the
+    same split applies to SEND-DATA: intermediate frames pass ``send_data=False``
+    and only the last frame grants the send turn. A transport with
+    ``drain_responses`` has RESPONSE acks consumed between frames so they are
+    not treated as that AID.
+
+    ``fps`` of 0 sends the sequence back to back. ``sleep`` is injectable so a
+    test can play the frames on a fake clock (#404).
+    """
+    frames = list(frames)
+    if not frames:
+        return
+    delay = (1.0 / fps) if fps else 0.0
+    last = len(frames) - 1
+    for i, frame in enumerate(frames):
+        is_last = i == last
+        data = with_keyboard_restore(frame, is_last)
+        print("TX:", binascii.hexlify(data))
+        _send_record(transport, data, send_data=is_last)
+        if is_last:
+            return
+        drain = getattr(transport, "drain_responses", None)
+        if drain is not None:
+            drain()
+        if delay:
+            sleep(delay)
+
+
+def _send_record(transport, data, *, send_data):
+    """Send one record, passing ``send_data`` when the transport accepts it.
+
+    The ISPF fakes take only ``data``. A TypeError on the keyword is that
+    signature, not a failed send — the record goes out once, without the flag.
+    """
+    send = transport.send
+    try:
+        send(data, send_data=send_data)
+    except TypeError:
+        send(data)
 
 
 def send_tso_logon(transport, error_msg: str = None, model=None, alarm=False,

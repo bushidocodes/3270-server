@@ -146,7 +146,8 @@ E_DT_BID = 0x09            # CONTENTION-RESOLUTION: client bids to send (unused,
 # REQUEST-FLAG (header byte 1). With the CONTENTION-RESOLUTION function the
 # SEND-DATA bit grants the client permission to send on the 3270 session; a
 # client that receives a 3270-DATA record without it must BID and wait before
-# sending. We always grant it (send-a-screen-then-read), so a BID never occurs.
+# sending. A screen that then waits for an AID grants it. An animation frame
+# withholds it until the last frame, so the send turn stays with the host (#404).
 E_RQF_SEND_DATA = 0x01
 
 # RESPONSE-FLAG (header byte 2). Outbound it asks whether the client should
@@ -250,28 +251,35 @@ class TN3270EStream:
         self.last_response = None    # (seq, positive_bool, code) of the last ack
         self._rxbuf = bytearray()    # inbound bytes not yet framed into records
         self.last_screen = None      # last 3270-DATA record sent (for redisplay)
+        # Events drained ahead of the next blocking read (an AID or SYSREQ that
+        # arrived between animation frames). Empty unless drain_responses ran.
+        self._pushed = []
         # Records sent under RESPONSES and not yet acknowledged: seq -> (data,
-        # retries). A positive response prunes its entry; a negative one
-        # retransmits it (up to _RESPONSE_MAX_RETRIES) so a NAK'd screen recovers.
+        # retries, send_data). A positive response prunes its entry; a negative
+        # one retransmits it (up to _RESPONSE_MAX_RETRIES) so a NAK'd screen
+        # recovers, with the same SEND-DATA choice as the original send.
         self._pending = {}
 
-    def sendall(self, data):
+    def sendall(self, data, send_data=True):
+        """Send one 3270 record. ``send_data`` grants the CONTENTION-RESOLUTION
+        send turn (the default). Intermediate animation frames pass False so
+        the client is not told it may send until the last frame (#404)."""
         self.last_screen = data      # remember it so SYSREQ resume can redisplay
-        self._send_3270(data, retries=0)
+        self._send_3270(data, retries=0, send_data=send_data)
 
-    def _send_3270(self, data, retries):
+    def _send_3270(self, data, retries, send_data=True):
         """Frame and send one 3270-DATA record. Under RESPONSES it carries a fresh
         sequence and is tracked in ``_pending`` for possible retransmission."""
-        # REQUEST-FLAG: with CONTENTION-RESOLUTION we grant the client permission
-        # to send on the 3270 session (SEND-DATA) with every screen, so it never
-        # has to bid before returning input.
-        request_flag = E_RQF_SEND_DATA if self.contention else 0x00
+        # REQUEST-FLAG: with CONTENTION-RESOLUTION, grant SEND-DATA unless this
+        # is an intermediate animation frame. Withholding it keeps the client
+        # from sending (or bidding) until the last frame restores the turn.
+        request_flag = E_RQF_SEND_DATA if (self.contention and send_data) else 0x00
         if self.responses:
             # Ask the client to acknowledge this record under a fresh sequence.
             self._seq = (self._seq + 1) & 0xFFFF
             header = bytes([E_DT_3270_DATA, request_flag, E_RSF_ALWAYS_RESPONSE,
                             (self._seq >> 8) & 0xFF, self._seq & 0xFF])
-            self._pending[self._seq] = (data, retries)
+            self._pending[self._seq] = (data, retries, send_data)
             if len(self._pending) > _RESPONSE_PENDING_CAP:   # bound the memory
                 self._pending.pop(next(iter(self._pending)))
         else:
@@ -335,13 +343,38 @@ class TN3270EStream:
         entry = self._pending.pop(seq, None) if seq is not None else None
         if positive or entry is None:
             return   # acknowledged, or an unknown/already-recovered sequence
-        data, retries = entry
+        data, retries, send_data = entry
         if retries >= _RESPONSE_MAX_RETRIES:
             logger.warning(
                 f"TN3270E: giving up on seq {seq} after {retries} retransmit(s)")
             return
         logger.info(f"TN3270E: retransmitting seq {seq} (attempt {retries + 1})")
-        self._send_3270(data, retries + 1)
+        self._send_3270(data, retries + 1, send_data=send_data)
+
+    def drain_responses(self):
+        """Consume TN3270E RESPONSE acks that are already available.
+
+        Non-blocking. RESPONSE records are handled by :meth:`on_response` (via
+        :meth:`next_event`) and are never returned as input. Anything else that
+        is already buffered — a 3270-DATA AID, SYSREQ, ATTN — is pushed back so
+        the next :meth:`next_event` delivers it. Used between animation frames
+        so acks do not pile up and are not mistaken for the AID the session
+        reads after the last frame (#404).
+        """
+        if self._pushed:
+            return
+        old = self._sock.gettimeout()
+        self.settimeout(0)
+        try:
+            try:
+                ev = self.next_event()
+            except (BlockingIOError, TimeoutError, socket.timeout, ssl.SSLWantReadError):
+                return
+            # next_event swallows RESPONSE records. Anything it returns is real
+            # input, or None for disconnect, and belongs to the session read.
+            self._pushed.append(ev)
+        finally:
+            self.settimeout(old)
 
     def next_event(self):
         """Return the next inbound event, or ``None`` on disconnect:
@@ -352,6 +385,8 @@ class TN3270EStream:
         - ``("sysreq",)`` — the client pressed SYSREQ (Telnet AO);
         - ``("attn",)`` — the client pressed ATTN (Telnet IP).
         """
+        if self._pushed:
+            return self._pushed.pop(0)
         while True:
             unit = self._next_unit()
             if unit is None:
@@ -1279,28 +1314,46 @@ def run_nvt_session(client_socket, initial=b""):
 
 # ── the Transport port (#351) ────────────────────────────────────────────────
 # The seam between this protocol layer and the TSO/ISPF application in
-# session.py. The application performs exactly two operations against the
-# connection — send one rendered 3270 record, await one parsed AID reply — so
-# the port is exactly those two methods, derived from the call sites rather
-# than invented. Anything protocol-shaped (Telnet negotiation, TN3270E
-# framing/RESPONSES/SYSREQ/ATTN, TLS, the reply codec) stays on this side of
-# the seam, inside read_client_input and the stream classes above.
+# session.py. The session loops send one rendered 3270 record and await one
+# parsed AID reply. Animation (#404) uses the same send, plus an optional
+# ``send_data`` flag and ``drain_responses`` so partial frames can withhold
+# the TN3270E send turn and drop RESPONSE acks without reading an AID.
+# Anything protocol-shaped (Telnet negotiation, TN3270E framing, RESPONSES,
+# SYSREQ/ATTN, TLS, the reply codec) stays on this side of the seam.
 
 class SocketTransport:
     """The application's port onto a negotiated connection.
 
     Wraps whatever :func:`handle_client` ended negotiation with — a plain
-    socket, a TLS-wrapped one, or a :class:`TN3270EStream` — behind the two
-    operations :func:`session.run` needs. A test drives the same application
-    with an in-memory fake instead (see test_session.py)."""
+    socket, a TLS-wrapped one, or a :class:`TN3270EStream`. :func:`session.run`
+    sends records and reads AID replies; :func:`session.play_frames` also
+    drains TN3270E RESPONSE acks between frames. A test drives the same
+    application with an in-memory fake instead (see test_session.py)."""
 
     def __init__(self, client_socket):
         self.client_socket = client_socket
 
-    def send(self, data: bytes):
+    def send(self, data: bytes, send_data: bool = True):
         """Send one fully rendered 3270 record (already IAC-escaped and
-        IAC-EOR-terminated by the render layer)."""
-        self.client_socket.sendall(data)
+        IAC-EOR-terminated by the render layer).
+
+        ``send_data`` is the TN3270E CONTENTION-RESOLUTION send turn. It stays
+        granted for a full screen and for the ISPF message patch. An animation
+        passes False on intermediate frames so SEND-DATA is withheld until the
+        last frame (#404). A plain (non-TN3270E) socket ignores it.
+        """
+        sock = self.client_socket
+        if isinstance(sock, TN3270EStream):
+            sock.sendall(data, send_data=send_data)
+        else:
+            sock.sendall(data)
+
+    def drain_responses(self):
+        """Read TN3270E RESPONSE acks already waiting, without blocking for an
+        AID. A no-op on a plain socket. See :meth:`TN3270EStream.drain_responses`."""
+        sock = self.client_socket
+        if isinstance(sock, TN3270EStream):
+            sock.drain_responses()
 
     def read_input(self):
         """Block for the next parsed AID reply: ``(aid, fields, cursor)``, or

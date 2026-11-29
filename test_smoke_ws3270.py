@@ -1108,3 +1108,163 @@ def test_ws3270_help_works_on_a_pulldown_item():
     ])
     assert "Log Data Set defaults" in out, out[-1500:]        # pull-down opened
     assert "Log Data Set Defaults HELP" in out, out[-1500:]   # item help then shown
+
+
+def _animation_frames():
+    """Three partial Writes: a text + RA fill, a GE rule, then the closing text.
+
+    Each later frame patches the buffer; nothing erases it. ALPHA and the dash
+    run land first, the graphic rule second, and CHARLIE replaces ALPHA last.
+    """
+    from screen import GraphicText, Screen, Text
+
+    scr = Screen()
+    return [
+        scr.render_partial([Text(1, 1, "ALPHA"), Text(3, 0, "-" * 10)]),
+        scr.render_partial([GraphicText.box_top(5, 0, 22)]),
+        scr.render_partial([Text(1, 1, "CHARLIE")]),
+    ]
+
+
+def _serve_animation(frames, fps):
+    """Negotiate one client, unlock a starter screen, then play ``frames``.
+
+    The starter screen restores the keyboard so the emulator can send one AID.
+    That AID locks the keyboard; the scheduler then keeps it locked (and, under
+    TN3270E CONTENTION-RESOLUTION, withholds SEND-DATA) until the last frame.
+    Returns ``(port, thread, errors)``.
+    """
+    import session as app
+    from screen import Field, Screen, Text
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    errors = []
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            model, _ = server.tn3270_negotiate(conn)
+            sock = conn
+            if model.tn3270e:
+                sock = server.TN3270EStream(
+                    conn, responses=model.tn3270e_responses,
+                    sysreq=model.tn3270e_sysreq,
+                    bind_image=model.tn3270e_bind_image,
+                    contention=model.tn3270e_contention)
+                if model.tn3270e_bind_image:
+                    sock.send_bind()
+            transport = server.SocketTransport(sock)
+            # One unlocked screen so the emulator can Enter. The AID locks the
+            # keyboard; only the last animation frame may unlock it.
+            ready = (Screen()
+                     .add(Text(0, 1, "READY"))
+                     .add(Field(0, 10, 8, cursor=True)))
+            transport.send(ready.render())
+            if server.read_client_input(sock) is None:
+                errors.append(RuntimeError("client disconnected before the animation"))
+                return
+            app.play_frames(transport, frames, fps=fps)
+            sock.settimeout(15)
+            try:
+                while sock.recv(4096):
+                    pass
+            except OSError:
+                pass
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            srv.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return port, thread, errors
+
+
+def _action_results(out):
+    """``(data_text, status_line, outcome)`` for each s3270 action.
+
+    ``outcome`` is ``ok`` or ``error``. Ascii() fills ``data_text``; a Wait
+    leaves it empty and reports the keyboard on ``status_line`` (``U`` unlocked,
+    ``L`` locked).
+    """
+    results, data, status = [], [], None
+    for line in out.splitlines():
+        if line.startswith("data:"):
+            data.append(line.split(":", 1)[1])
+        elif line.strip() in ("ok", "error"):
+            results.append(("\n".join(data), status or "", line.strip()))
+            data, status = [], None
+        else:
+            status = line
+    return results
+
+
+def test_s3270_animation_frames_render_and_unlock_on_the_last():
+    """Partial Write frames play without an AID between them.
+
+    Enter locks the keyboard and the action does not return until a later
+    Write restores it — s3270 will not read the next command while
+    OIA_LOCKED is set. The scheduler's intermediate frames leave that lock
+    alone; the last frame clears it. The screen that follows is the three
+    patches composed (the RA dashes, the GE rule, and CHARLIE), not a
+    repaint. Skipped when no s3270/ws3270 is installed, same as the other
+    smoke tests.
+    """
+    _require_emulator()
+    port, thread, errors = _serve_animation(_animation_frames(), fps=1)
+    out, trace = _drive_traced(port, [
+        "Wait(15,InputField)",  # starter screen, keyboard restored
+        "Enter()",              # the only AID; blocks until the last frame
+        "Wait(2,Unlock)",       # keyboard is already restored
+        "Ascii()",
+        "Quit()",
+    ])
+    thread.join(5)
+    assert not errors, errors
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+
+    results = _action_results(out)
+    screens = [text for text, _status, outcome in results if "CHARLIE" in text]
+    assert screens, out[-2000:]
+    screen = screens[-1]
+    # Every frame's patch is still visible: dashes (RA), the box (GE), and
+    # the last frame's text. READY is the starter screen, which a partial
+    # Write does not erase.
+    assert "CHARLIE" in screen and "ALPHA" not in screen, screen
+    assert "READY" in screen and "----------" in screen, screen
+    assert "┌" in screen or "─" in screen, screen
+    # Wait(Unlock) after Enter succeeded: the status line is unlocked.
+    unlock = [status for text, status, outcome in results
+              if outcome == "ok" and not text and status.startswith("U ")]
+    assert unlock, out[-1500:]
+
+    # The three animation records, in order, with keyboard-restore only on
+    # the last. Enter's lock is cleared by that restoring Write and not before.
+    # The trace truncates long lines with " ...", so the closing quote on
+    # CHARLIE is not always present.
+    alpha = trace.find("'ALPHA'")
+    graphic = trace.find("GraphicEscape")
+    restore = trace.find("< Write(reset,restore)")
+    charlie = trace.find("'CHARLIE")
+    aid_lock = trace.find("Keyboard lock(key_AID)")
+    assert -1 not in (alpha, graphic, restore, charlie, aid_lock), trace[-2500:]
+    assert alpha < graphic < restore < charlie, trace[-2500:]
+    assert trace.count("< Write(reset,restore)") == 1
+    # The dash run and the box rule are RA orders (the box's is GE'd). The
+    # trace truncates each Write onto one line, so count the order by name.
+    assert trace.find("RepeatToAddress") != -1, trace[-2500:]
+    unlock_at = trace.find("Keyboard unlock(do_reset)", aid_lock)
+    assert restore < unlock_at, trace[-2500:]
+    assert "Keyboard unlock(do_reset)" not in trace[aid_lock:restore]
+
+    # Enter blocked for the whole sequence (a 1s gap before each of the last
+    # two frames). An earlier restore would have let it return in well under
+    # a second.
+    elapsed = [float(status.split()[-1])
+               for _text, status, outcome in results
+               if outcome == "ok" and status.split()[-1][:1].isdigit()]
+    assert elapsed and max(elapsed) >= 1.5, (elapsed, out[-800:])
