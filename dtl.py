@@ -548,7 +548,14 @@ class _DTLParser(HTMLParser):
         self._hp = (self._text_colour(a), self._hp_hilite(a), self._hp_intensity(a))
 
     def _end_hp(self):
-        """Close the open <hp>: bank its text as an emphasised run."""
+        """Close the open <hp>: bank its text as an emphasised run.
+
+        A stray end tag — no phrase is open — is a no-op. That is a second
+        ``</hp>``/``</rp>`` after the phrase already closed, or the outer end
+        tag of a nested ``<hp>`` (nesting is not stacked). Unpacking ``_hp``
+        when it is None aborted the whole panel with TypeError."""
+        if self._hp is None:
+            return
         color, hilite, intensity = self._hp
         self._runs.append(("".join(self._chars), color, hilite, intensity))
         self._chars = []
@@ -1566,10 +1573,14 @@ class _DTLParser(HTMLParser):
 
     def _inline_end_hp(self, tag):
         # Closing an inline <hp>/<rp> banks its emphasised run and keeps the
-        # enclosing text element open (it is not a block child).
+        # enclosing text element open (it is not a block child). Once the phrase
+        # is closed, ``_runs`` is still set but ``_hp`` is None; a further end
+        # tag is consumed as a no-op. Returning False would fall through and
+        # flush the enclosing element.
         if self._runs is None:
             return False
-        self._end_hp()
+        if self._hp is not None:
+            self._end_hp()
         return True
 
     def _inline_end_assignl(self, tag):
