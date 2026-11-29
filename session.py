@@ -116,8 +116,8 @@ def play_frames(transport, frames, fps=10, sleep=time.sleep):
     """Send partial-Write frames on a timer without waiting for an AID.
 
     ``frames`` are rendered 3270 records (Write or Erase/Write, already
-    IAC-escaped and IAC-EOR-terminated — a Write plus SBA and RA/GE patches is
-    the usual shape). Each frame is sent, then the scheduler pauses ``1/fps``
+    IAC-escaped and IAC-EOR-terminated — a Write plus SBA and RA, GE, or MF
+    patches is the usual shape). Each frame is sent, then the scheduler pauses ``1/fps``
     seconds. There is no pause and no read after the last frame: the caller
     accepts one AID afterwards. Nothing between frames blocks on input.
 

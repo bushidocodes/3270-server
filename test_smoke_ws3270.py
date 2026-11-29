@@ -733,6 +733,46 @@ def test_s3270_background_color_paints_a_fill():
     assert "Data stream error" not in trace
 
 
+def test_s3270_modify_field_changes_attribute_and_keeps_text():
+    """MF retints a field the emulator already has. The text is not rewritten.
+
+    The first record paints STATUS with a plain field attribute. After Enter,
+    a Write of SBA + MF sets reverse video and red. ReadBuffer before that
+    write has the original characters and no highlight; the one after has the
+    same characters plus the new attribute. Skipped when no emulator is
+    installed, like the other smoke tests.
+    """
+    _require_emulator()
+    from screen import Screen, Text, Field, Color, Highlight
+
+    scr = Screen()
+    scr.add(Text(2, 1, "STATUS"))
+    scr.add(Field(4, 1, 4, name="x", cursor=True))
+    modified = scr.render_modify(
+        [(2, 1)], highlight=Highlight.REVERSE, color=Color.RED)
+    port = _serve_field_then_erase(scr.render(), modified)
+    out, trace = _drive_traced(port, [
+        "Wait(20,Unlock)",
+        "Ascii()",
+        "ReadBuffer()",
+        "Enter()",
+        "Wait(20,Unlock)",
+        "Ascii()",
+        "ReadBuffer()",
+        "Quit()",
+    ], model="3279-2-E")
+
+    # STATUS is EBCDIC E2 E3 C1 E3 E4 E2, which ReadBuffer(Ascii) prints as
+    # the workstation bytes 53 54 41 54 55 53. Two dumps: before MF and after.
+    lines = [ln.lower() for ln in out.splitlines() if "53 54 41 54 55 53" in ln.lower()]
+    assert len(lines) >= 2, out[-3000:]
+    assert "41=f2" not in lines[0], lines[0]
+    assert "41=f2" in lines[-1] and "42=f2" in lines[-1], lines[-1]
+    assert out.count("STATUS") >= 2, out[-2000:]
+    assert "ModifyField" in trace, trace[-2000:]
+    assert "Data stream error" not in trace
+
+
 def test_ws3270_renders_character_level_set_attribute():
     """A field with mixed colour (an emphasised keyword in a line of text, via SA
     orders) renders on a real emulator: it processes our Set Attribute orders and
