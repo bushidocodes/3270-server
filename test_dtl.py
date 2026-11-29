@@ -494,6 +494,33 @@ def test_hp_intense_var_resolves_intensity():
     assert s.items[1] == Text(0, 3, "Y", DisplayIntensity.HIGH, role="text")
 
 
+def test_stray_or_nested_hp_end_tag_does_not_abort_panel_load():
+    # A second </hp> after the phrase has already closed — or the outer end tag
+    # of a nested <hp>, which is not stacked — used to unpack _hp is None and
+    # abort the whole panel with TypeError. The extra end tag is ignored; the
+    # text already captured, including the open phrase's emphasis, stays.
+    stray = load_dtl(
+        '<panel name=x>Title<p>a <hp color="red">b</hp> c</hp> d</p></panel>'
+    )
+    body = next(it for it in stray.items if isinstance(it, Text) and "b" in it.text)
+    assert body.text == "a b c d"
+    assert body.runs == [
+        ("a ", None, None),
+        ("b", Color.RED, None),
+        (" c d", None, None),
+    ]
+
+    nested = load_dtl(
+        '<panel><info><hp color="red">a<hp color="blue">b</hp>c</hp></info></panel>'
+    )
+    assert nested.items[0].text == "abc"
+    assert nested.items[0].runs == [
+        ("a", None, None),
+        ("b", Color.BLUE, None),
+        ("c", None, None),
+    ]
+
+
 def test_dtafld_emits_prompt_then_field():
     s = load_dtl(
         '<panel><dtafld datavar="userid" '
