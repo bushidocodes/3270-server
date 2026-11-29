@@ -7,9 +7,12 @@ byte-for-byte unchanged. A colour render emits Start Field Extended (0x29)
 carrying the basic field attribute plus colour/highlight pairs.
 """
 import server
+from dataclasses import replace
+
+from ds3270 import SessionContext
 from screen import (
     Screen, Text, Field, Color, Highlight, _role_colour,
-    SF, SFE, XA_BASIC, XA_FOREGROUND, XA_HIGHLIGHT,
+    SF, SFE, SA, RA, XA_BASIC, XA_FOREGROUND, XA_BACKGROUND, XA_HIGHLIGHT,
 )
 from dtl import load_panel, load_dtl
 
@@ -19,10 +22,20 @@ def load_panel_src(src):
     return load_dtl(f"<panel>{src}</panel>")
 
 
-def _render(item, color=False):
+def _render(item, color=False, bgcolor=False):
     buf = bytearray()
-    item.render(buf, color=color)
+    item.render(buf, color=color, bgcolor=bgcolor)
     return bytes(buf)
+
+
+# The 16 host colours, in attribute-value order (F0–FF). WHITE (F7) is
+# neutral/white; TRUE_WHITE is FF.
+_HOST_COLORS = (
+    Color.NEUTRAL_BLACK, Color.BLUE, Color.RED, Color.PINK, Color.GREEN,
+    Color.TURQUOISE, Color.YELLOW, Color.WHITE, Color.BLACK, Color.DEEP_BLUE,
+    Color.ORANGE, Color.PURPLE, Color.PALE_GREEN, Color.PALE_TURQUOISE,
+    Color.GRAY, Color.TRUE_WHITE,
+)
 
 
 # ── the screen model ─────────────────────────────────────────────────────────
@@ -63,6 +76,107 @@ def test_highlight_and_color_together_three_pairs():
     assert (XA_HIGHLIGHT, Highlight.REVERSE.value) in list(zip(body[0::2], body[1::2]))
 
 
+def test_host_palette_covers_all_sixteen_colors():
+    assert [c.value for c in _HOST_COLORS] == list(range(0xF0, 0x100))
+    # The seven base foregrounds keep the values panels already emit.
+    assert Color.BLUE.value == 0xF1 and Color.WHITE.value == 0xF7
+    assert Color.TRUE_WHITE.value == 0xFF
+    assert Color.NEUTRAL_BLACK.value == 0xF0
+
+
+def test_each_host_color_emits_as_foreground_and_background():
+    for c in _HOST_COLORS:
+        fg = _render(Text(1, 0, "X", color=c), color=True, bgcolor=True)
+        assert bytes([XA_FOREGROUND, c.value]) in fg
+        assert XA_BACKGROUND not in fg
+        bg = _render(Text(1, 0, "X", background=c), color=True, bgcolor=True)
+        i = bg.index(SFE)
+        assert bg[i + 1] == 2                 # basic + background
+        assert bytes([XA_BACKGROUND, c.value]) in bg
+        # SA carries the same background on a character run.
+        rich = _render(Text.rich(1, 0, [("X", None)], background=c),
+                       color=True, bgcolor=True)
+        assert bytes([SA, XA_BACKGROUND, c.value]) in rich
+
+
+def test_background_and_foreground_share_one_sfe():
+    out = _render(Text(1, 0, "X", color=Color.YELLOW, background=Color.BLUE),
+                  color=True, bgcolor=True)
+    i = out.index(SFE)
+    assert out[i + 1] == 3                    # basic + foreground + background
+    body = out[i + 2:i + 8]
+    pairs = list(zip(body[0::2], body[1::2]))
+    assert (XA_FOREGROUND, Color.YELLOW.value) in pairs
+    assert (XA_BACKGROUND, Color.BLUE.value) in pairs
+    assert XA_HIGHLIGHT not in body
+
+
+def test_background_falls_back_to_reverse_without_support():
+    """No Query-Reply background support: the fill is reverse video, and the
+    background colour is the foreground. XA 0x45 is not sent."""
+    out = _render(Text(1, 0, "X", color=Color.YELLOW, background=Color.BLUE),
+                  color=True, bgcolor=False)
+    assert XA_BACKGROUND not in out
+    assert bytes([XA_FOREGROUND, Color.BLUE.value]) in out
+    assert bytes([XA_FOREGROUND, Color.YELLOW.value]) not in out
+    assert bytes([XA_HIGHLIGHT, Highlight.REVERSE.value]) in out
+
+
+def test_background_fallback_on_sa_runs():
+    rich = Text.rich(1, 0, [("AB", Color.YELLOW)], background=Color.ORANGE)
+    out = _render(rich, color=True)
+    assert XA_BACKGROUND not in out
+    assert bytes([SA, XA_FOREGROUND, Color.ORANGE.value]) in out
+    assert bytes([SA, XA_HIGHLIGHT, Highlight.REVERSE.value]) in out
+    assert Color.YELLOW.value not in out
+
+
+def test_phrase_background_is_an_sa_pair():
+    rich = Text.rich(1, 0, [("no ", None), ("yes", None, None, Color.PURPLE)])
+    out = _render(rich, color=True, bgcolor=True)
+    assert bytes([SA, XA_BACKGROUND, Color.PURPLE.value]) in out
+    # The background does not bleed past the phrase: it is reset.
+    assert out.rindex(bytes([SA, XA_BACKGROUND, 0x00])) > out.rindex(
+        bytes([SA, XA_BACKGROUND, Color.PURPLE.value]))
+
+
+def test_space_fill_with_background_uses_ra_and_xa_45():
+    out = _render(Text(1, 0, " " * 10, background=Color.RED),
+                  color=True, bgcolor=True)
+    assert RA in out
+    assert bytes([XA_BACKGROUND, Color.RED.value]) in out
+
+
+def test_background_is_ignored_on_a_mono_terminal():
+    colored = Text(1, 0, "HI", color=Color.RED, background=Color.BLUE)
+    plain = Text(1, 0, "HI")
+    assert _render(colored, color=False) == _render(plain, color=False)
+    assert _render(colored, color=False, bgcolor=True) == _render(plain, color=False)
+
+
+def test_hidden_field_background_is_not_emitted():
+    hidden = Field(1, 0, 8, name="p", hidden=True, background=Color.RED)
+    assert SFE not in _render(hidden, color=True, bgcolor=True)
+
+
+def test_screen_render_reads_background_support_from_the_model():
+    item = Text(1, 0, "X", background=Color.GREEN)
+    capable = replace(server.parse_terminal_type("IBM-3279-2-E"),
+                      background_color=True)
+    painted = Screen().add(item).render(
+        session=SessionContext(color=True, model=capable))
+    assert bytes([XA_BACKGROUND, Color.GREEN.value]) in painted
+    plain = replace(server.parse_terminal_type("IBM-3279-2-E"),
+                    background_color=False)
+    fallback = Screen().add(item).render(
+        session=SessionContext(color=True, model=plain))
+    assert XA_BACKGROUND not in fallback
+    assert bytes([XA_HIGHLIGHT, Highlight.REVERSE.value]) in fallback
+    partial = Screen().render_partial(
+        [item], session=SessionContext(color=True, model=capable))
+    assert bytes([XA_BACKGROUND, Color.GREEN.value]) in partial
+
+
 def test_default_color_does_not_force_sfe():
     # Color.DEFAULT means "no explicit colour" — should not emit SFE.
     assert SFE not in _render(Text(1, 0, "HI", color=Color.DEFAULT), color=True)
@@ -99,13 +213,68 @@ def test_dtl_dtafld_color_is_on_the_field_not_the_prompt():
 
 
 def test_dtl_color_keywords():
-    for kw, want in [("white", Color.WHITE), ("red", Color.RED), ("blue", Color.BLUE),
-                     ("green", Color.GREEN), ("pink", Color.PINK),
-                     ("yellow", Color.YELLOW), ("turq", Color.TURQUOISE)]:
+    names = [("white", Color.WHITE), ("red", Color.RED), ("blue", Color.BLUE),
+             ("green", Color.GREEN), ("pink", Color.PINK),
+             ("yellow", Color.YELLOW), ("turq", Color.TURQUOISE),
+             ("neutral", Color.NEUTRAL_BLACK), ("black", Color.BLACK),
+             ("deepblue", Color.DEEP_BLUE), ("orange", Color.ORANGE),
+             ("purple", Color.PURPLE), ("palegreen", Color.PALE_GREEN),
+             ("paleturq", Color.PALE_TURQUOISE), ("gray", Color.GRAY),
+             ("grey", Color.GRAY), ("truewhite", Color.TRUE_WHITE)]
+    for kw, want in names:
         s = load_panel_src(
             f'<dtafld datavar="u" color="{kw}">X</dtafld>')
         field = next(i for i in s.items if isinstance(i, Field))
         assert field.color is want, kw
+
+
+def test_dtl_bgcolor_on_the_same_tags_as_color():
+    s = load_panel_src(
+        '<dtafld datavar="u" color="yellow" bgcolor="blue">Name</dtafld>')
+    field = next(i for i in s.items if isinstance(i, Field))
+    assert field.color is Color.YELLOW
+    assert field.background is Color.BLUE
+    # Mono drops both extended colours, so a bgcolor does not change the bytes.
+    plain = load_panel_src('<dtafld datavar="u" color="yellow">Name</dtafld>')
+    assert s.render(color=False) == plain.render(color=False)
+    painted = s.render(color=True, bgcolor=True)
+    assert bytes([XA_BACKGROUND, Color.BLUE.value]) in painted
+    assert bytes([XA_FOREGROUND, Color.YELLOW.value]) in painted
+
+    choices = load_panel_src(
+        '<selfld bgcolor="orange"><choice selchar="1">Alpha</choice></selfld>')
+    texts = [i for i in choices.items if isinstance(i, Text)]
+    assert texts and all(t.background is Color.ORANGE for t in texts)
+
+    table = load_dtl(
+        '<panel><lstfld>'
+        '<lstcol datavar="v" usage="out" colwidth="6" bgcolor="purple">Val</lstcol>'
+        '</lstfld></panel>', rows=[{"v": "HI"}])
+    cell = next(i for i in table.items if isinstance(i, Text) and i.text.strip() == "HI")
+    assert cell.background is Color.PURPLE
+
+    note = load_panel_src('<note bgcolor="palegreen">Careful</note>')
+    head = next(i for i in note.items if isinstance(i, Text) and i.text.startswith("Note:"))
+    assert head.background is Color.PALE_GREEN
+
+
+def test_dtl_bgcolor_percent_variable():
+    s = load_dtl('<panel><dtafld datavar="u"'
+                 ' bgcolor="%FILL">X</dtafld></panel>', FILL="truewhite")
+    field = next(i for i in s.items if isinstance(i, Field))
+    assert field.background is Color.TRUE_WHITE
+
+
+def test_dtl_hp_bgcolor_is_a_run():
+    s = load_panel_src('<info>see <hp bgcolor="deepblue">THIS</hp> now</info>')
+    it = next(i for i in s.items if isinstance(i, Text) and i.runs)
+    assert ("THIS", None, None, Color.DEEP_BLUE) in it.runs
+    data = s.render(color=True, bgcolor=True)
+    assert bytes([SA, XA_BACKGROUND, Color.DEEP_BLUE.value]) in data
+    # Without background support the phrase falls back to reverse video.
+    fallback = s.render(color=True)
+    assert XA_BACKGROUND not in fallback
+    assert bytes([XA_HIGHLIGHT, Highlight.REVERSE.value]) in fallback
 
 
 def test_dtl_color_percent_variable():

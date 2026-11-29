@@ -231,13 +231,14 @@ def _balanced_parens(s, open_idx):
                 return s[open_idx + 1:i]
     return s[open_idx + 1:]
 
-# DTL COLOR / HILITE attribute values → the screen model's enums. These are real
-# DTL attributes (COLOR=WHITE|RED|BLUE|GREEN|PINK|YELLOW|TURQ|%var, HILITE=USCORE|
-# BLINK|REVERSE) carried by the CUA element tags that accept them (<dtafld>,
-# <selfld>, <lstcol>, <hp>, <note>/<notel>/<nt>, <attr>). The canonical keywords
-# are the DTL ones; a few friendly aliases are tolerated. Colour is emitted only
-# to colour-capable terminals (Screen.render(color=True)); a mono terminal
-# ignores it, so panels stay byte-identical there.
+# DTL COLOR / BGCOLOR / HILITE attribute values → the screen model's enums. These
+# are real DTL attributes (COLOR=WHITE|RED|BLUE|GREEN|PINK|YELLOW|TURQ|%var,
+# HILITE=USCORE|BLINK|REVERSE) carried by the CUA element tags that accept them
+# (<dtafld>, <selfld>, <lstcol>, <hp>, <note>/<notel>/<nt>, <attr>), plus
+# BGCOLOR on those same tags. The extra COLOR names are the rest of the 16-color
+# host palette (neutral/black through true white). Colour is emitted only to
+# colour-capable terminals (Screen.render(color=True)); a mono terminal ignores
+# it, so panels stay byte-identical there.
 _COLORS = {
     "white": Color.WHITE,
     "red": Color.RED,
@@ -250,6 +251,19 @@ _COLORS = {
     "turquoise": Color.TURQUOISE,
     "cyan": Color.TURQUOISE,
     "magenta": Color.PINK,
+    # 16-color host palette beyond the seven base foregrounds (F0, F8–FF).
+    "neutral": Color.NEUTRAL_BLACK,
+    "neutralblack": Color.NEUTRAL_BLACK,
+    "black": Color.BLACK,
+    "deepblue": Color.DEEP_BLUE,
+    "orange": Color.ORANGE,
+    "purple": Color.PURPLE,
+    "palegreen": Color.PALE_GREEN,
+    "paleturq": Color.PALE_TURQUOISE,
+    "paleturquoise": Color.PALE_TURQUOISE,
+    "gray": Color.GRAY,
+    "grey": Color.GRAY,
+    "truewhite": Color.TRUE_WHITE,
 }
 
 _HIGHLIGHTS = {
@@ -459,6 +473,23 @@ def _resolve_color(value, subs):
     return _COLORS.get(v.strip().lower())
 
 
+def _sa_runs(runs):
+    """DTL ``(text, color, hilite, intens[, background])`` → SA runs.
+
+    Intensity can't ride an SA order (it splits the line elsewhere). A
+    background is kept as a 4th element only when the phrase set one, so a
+    run with no BGCOLOR stays the 3-tuple Text.rich already stores.
+    """
+    out = []
+    for r in runs:
+        bg = r[4] if len(r) > 4 else None
+        if bg is not None:
+            out.append((r[0], r[1], r[2], bg))
+        else:
+            out.append((r[0], r[1], r[2]))
+    return out
+
+
 class DTLError(ValueError):
     """Raised when DTL markup is malformed (missing required attribute, etc.)."""
 
@@ -550,6 +581,15 @@ class _DTLParser(HTMLParser):
         """The Color for a tag's COLOR= attribute (honouring %var), or None."""
         return _resolve_color(a.get("color"), self._subs)
 
+    def _background(self, a):
+        """The Color for a tag's BGCOLOR= attribute (honouring %var), or None.
+
+        Same keywords as COLOR, including the 16-color names. Emitted as
+        XA 0x45 when the terminal advertised background colour, otherwise as
+        reverse video with this colour as the foreground.
+        """
+        return _resolve_color(a.get("bgcolor"), self._subs)
+
     def _text_colour(self, a):
         """The heading/phrase colour for a CUA text tag (<hp>/<note>/<notel>/<nt>):
         its explicit COLOR= if any, else the standard CUA colour named by TYPE=
@@ -635,7 +675,8 @@ class _DTLParser(HTMLParser):
             self._runs = []
         self._runs.append(("".join(self._chars), None, None, None))
         self._chars = []
-        self._hp = (self._text_colour(a), self._hp_hilite(a), self._hp_intensity(a))
+        self._hp = (self._text_colour(a), self._hp_hilite(a), self._hp_intensity(a),
+                    self._background(a))
 
     def _end_hp(self):
         """Close the open <hp>: bank its text as an emphasised run.
@@ -646,8 +687,15 @@ class _DTLParser(HTMLParser):
         when it is None aborted the whole panel with TypeError."""
         if self._hp is None:
             return
-        color, hilite, intensity = self._hp
-        self._runs.append(("".join(self._chars), color, hilite, intensity))
+        color, hilite, intensity = self._hp[:3]
+        background = self._hp[3] if len(self._hp) > 3 else None
+        text = "".join(self._chars)
+        # A phrase with no background stays a 4-tuple, so every existing run
+        # consumer keeps seeing (text, color, hilite, intensity).
+        if background is not None:
+            self._runs.append((text, color, hilite, intensity, background))
+        else:
+            self._runs.append((text, color, hilite, intensity))
         self._chars = []
         self._hp = None
 
@@ -739,8 +787,9 @@ class _DTLParser(HTMLParser):
         if not (self._tag in _TEXT_TAGS or self._tag == "divider"):
             return False
         self._begin_hp(a)
-        if tag == "rp" and self._hp == (None, None, None):
-            self._hp = (None, Highlight.UNDERSCORE, None)
+        if tag == "rp" and self._hp[:3] == (None, None, None):
+            bg = self._hp[3] if len(self._hp) > 3 else None
+            self._hp = (None, Highlight.UNDERSCORE, None, bg)
         return True
 
     def _inline_start_varsub(self, tag, a):
@@ -854,6 +903,7 @@ class _DTLParser(HTMLParser):
             indent = self._opt_int(a.get("indent"), 0)
             self.screen.add(Text(ctx["row"], ctx["col"] + indent, heading,
                                  _intensity(a, "intens"), color=self._text_colour(a),
+                                 background=self._background(a),
                                  highlight=self._hilite(a), role="text"))
             ctx["row"] += 2               # heading + blank line before the items
         # SPACE sets the item-text indentation: YES → 3 columns, else 4.
@@ -1271,6 +1321,7 @@ class _DTLParser(HTMLParser):
             # DTL COLOR on a <selfld> colours its choices; a <choice> may
             # override with its own COLOR.
             "color": self._color(a),
+            "background": self._background(a),
             "ctx": ctx,
             "start_idx": len(self.screen.items),
             # TYPE=MULTI is a multiple-selection field: each choice gets its
@@ -2598,7 +2649,8 @@ class _DTLParser(HTMLParser):
         return f"{n}."
 
     def _emit_flow_lines(self, text, row, col, ctx, marker=None, marker_col=None,
-                         role=None, intensity=DisplayIntensity.NORMAL, offset=0):
+                         role=None, intensity=DisplayIntensity.NORMAL, offset=0,
+                         background=None):
         """Word-wrap ``text`` and emit it as protected lines from ``row`` at
         ``col`` (hanging indent for continuations). Optionally place a ``marker``
         (bullet/number) on the first line. ``offset`` indents the second and all
@@ -2610,37 +2662,43 @@ class _DTLParser(HTMLParser):
                                  role=role))
         for i, ln in enumerate(lines):
             self.screen.add(Text(row + i, col + (offset if i else 0), ln,
-                                 intensity, role=role))
+                                 intensity, role=role, background=background))
         if ctx is not None:
             ctx["row"] = row + len(lines)
 
     @staticmethod
     def _wrap_runs(runs, width):
-        """Word-wrap mixed-emphasis <hp> ``runs`` [(text, color, hilite)] into
+        """Word-wrap mixed-emphasis <hp> ``runs`` [(text, color, hilite[, bg])] into
         lines, each a list of runs. Whitespace is collapsed to single spaces (as
         the plain flow path does); each character — including the spaces inside a
         highlighted phrase — keeps its run's emphasis, so a phrase survives a wrap
-        boundary with its highlight/colour intact."""
-        chars, prev_space = [], True         # (char, color, hilite), ws-collapsed;
-        for text, color, hilite in runs:     # a collapsed space keeps its run's emph
+        boundary with its highlight/colour/background intact. A run with no
+        background is emitted as a 3-tuple, matching Text.rich's stored shape."""
+        def parts(run):
+            return (run[0], run[1], run[2] if len(run) > 2 else None,
+                    run[3] if len(run) > 3 else None)
+
+        chars, prev_space = [], True         # (char, color, hilite, bg), ws-collapsed;
+        for run in runs:                     # a collapsed space keeps its run's emph
+            text, color, hilite, bg = parts(run)
             for ch in text:
                 if ch.isspace():
                     if not prev_space:
-                        chars.append((" ", color, hilite))
+                        chars.append((" ", color, hilite, bg))
                     prev_space = True
                 else:
-                    chars.append((ch, color, hilite))
+                    chars.append((ch, color, hilite, bg))
                     prev_space = False
         while chars and chars[-1][0] == " ":
             chars.pop()
         # Split into words, each with the emphasis of the space that followed it
         # (that space becomes the joiner if the next word stays on the same line).
-        words, cur = [], []                  # each: (word_chars, (color, hilite)|None)
-        for ch, color, hilite in chars:
+        words, cur = [], []                  # each: (word_chars, (color, hilite, bg)|None)
+        for ch, color, hilite, bg in chars:
             if ch == " ":
-                words.append((cur, (color, hilite))); cur = []
+                words.append((cur, (color, hilite, bg))); cur = []
             else:
-                cur.append((ch, color, hilite))
+                cur.append((ch, color, hilite, bg))
         if cur:
             words.append((cur, None))
         lines, line, w, prev_sp = [], [], 0, None   # greedy pack words into width
@@ -2648,8 +2706,8 @@ class _DTLParser(HTMLParser):
             if not line:
                 line, w = list(word), len(word)
             elif w + 1 + len(word) <= width:
-                sc, sh = prev_sp if prev_sp else (None, None)
-                line.append((" ", sc, sh)); line.extend(word); w += 1 + len(word)
+                sc, sh, sb = prev_sp if prev_sp else (None, None, None)
+                line.append((" ", sc, sh, sb)); line.extend(word); w += 1 + len(word)
             else:
                 lines.append(line); line, w = list(word), len(word)
             prev_sp = sp
@@ -2658,9 +2716,14 @@ class _DTLParser(HTMLParser):
         out = []                             # coalesce each line's chars into runs
         for ln in lines:
             packed = []
-            for ch, color, hilite in ln:
-                if packed and packed[-1][1] == color and packed[-1][2] == hilite:
-                    packed[-1] = (packed[-1][0] + ch, color, hilite)
+            for ch, color, hilite, bg in ln:
+                if (packed and packed[-1][1] == color and packed[-1][2] == hilite
+                        and (packed[-1][3] if len(packed[-1]) > 3 else None) == bg):
+                    head = packed[-1]
+                    packed[-1] = ((head[0] + ch, color, hilite, bg) if bg is not None
+                                  else (head[0] + ch, color, hilite))
+                elif bg is not None:
+                    packed.append((ch, color, hilite, bg))
                 else:
                     packed.append((ch, color, hilite))
             out.append(packed)
@@ -2668,16 +2731,20 @@ class _DTLParser(HTMLParser):
 
     def _emit_flow_runs(self, runs, row, col, ctx, role):
         """Emit word-wrapped <hp> runs as protected lines: a line carrying any
-        emphasis becomes a Text.rich (SA colour/highlight per phrase), otherwise a
-        plain Text. Mono renders either as the plain text, so it is byte-identical
-        to the non-<hp> flow path."""
+        emphasis becomes a Text.rich (SA colour/highlight/background per phrase),
+        otherwise a plain Text. Mono renders either as the plain text, so it is
+        byte-identical to the non-<hp> flow path."""
+        def hot(r):
+            return (r[1] is not None or (len(r) > 2 and r[2] is not None)
+                    or (len(r) > 3 and r[3] is not None))
+
         lines = self._wrap_runs(runs, max(1, self.screen.width - (col + 1)))
         for i, line_runs in enumerate(lines):
-            if any(c is not None or h is not None for _, c, h in line_runs):
+            if any(hot(r) for r in line_runs):
                 self.screen.add(Text.rich(row + i, col, line_runs,
                                           intensity=DisplayIntensity.NORMAL, role=role))
             else:
-                self.screen.add(Text(row + i, col, "".join(t for t, _, _ in line_runs),
+                self.screen.add(Text(row + i, col, "".join(r[0] for r in line_runs),
                                      DisplayIntensity.NORMAL, role=role))
         if ctx is not None:
             ctx["row"] = row + len(lines)
@@ -2691,14 +2758,20 @@ class _DTLParser(HTMLParser):
         the plain flow path, and a wrap boundary drops its joining space, so the
         wrapped text matches _wrap byte-for-byte."""
         chars, prev_space = [], True         # collapse runs of whitespace to one space
-        for text, color, hilite, intens in runs:
+        for run in runs:
+            text, color, hilite, intens = run[0], run[1], run[2], run[3]
+            bg = run[4] if len(run) > 4 else None
             for ch in text:
+                # No background keeps the historic 4-tuple so the split below
+                # is unchanged. A BGCOLOR adds the colour as a 5th element.
+                piece = ((ch, color, hilite, intens) if bg is None
+                         else (ch, color, hilite, intens, bg))
                 if ch.isspace():
                     if not prev_space:
-                        chars.append((" ", color, hilite, intens))
+                        chars.append(piece)
                     prev_space = True
                 else:
-                    chars.append((ch, color, hilite, intens))
+                    chars.append(piece)
                     prev_space = False
         while chars and chars[-1][0] == " ":
             chars.pop()
@@ -2766,14 +2839,17 @@ class _DTLParser(HTMLParser):
             return ii if ii in (DisplayIntensity.HIGH,
                                 DisplayIntensity.NON_DISPLAY) else N
         segs, cur, cur_int = [], [], None     # group consecutive same-intensity chars
-        for j, (ch, cc, hh, ii) in enumerate(line):
+        for j, item in enumerate(line):
+            ch, cc, hh, ii = item[0], item[1], item[2], item[3]
+            bg = item[4] if len(item) > 4 else None
             e = eff(ii)
+            entry = (j, ch, cc, hh) if bg is None else (j, ch, cc, hh, bg)
             if cur and e is cur_int:
-                cur.append((j, ch, cc, hh))
+                cur.append(entry)
             else:
                 if cur:
                     segs.append((cur, cur_int))
-                cur, cur_int = [(j, ch, cc, hh)], e
+                cur, cur_int = [entry], e
         if cur:
             segs.append((cur, cur_int))
         for grp, intens in segs:
@@ -2789,17 +2865,25 @@ class _DTLParser(HTMLParser):
                 continue
             # single-field column of char index jj is col+1+jj; its SF is one left.
             sf_col = col + kept[0][0]
-            sub = []                          # coalesce into (text, color, hilite)
-            for _, ch, cc, hh in kept:
-                if sub and sub[-1][1] == cc and sub[-1][2] == hh:
-                    sub[-1] = (sub[-1][0] + ch, cc, hh)
+            sub = []                          # coalesce into (text, color, hilite[, bg])
+            for entry in kept:
+                ch, cc, hh = entry[1], entry[2], entry[3]
+                bg = entry[4] if len(entry) > 4 else None
+                prev_bg = sub[-1][3] if sub and len(sub[-1]) > 3 else None
+                if sub and sub[-1][1] == cc and sub[-1][2] == hh and prev_bg == bg:
+                    head = sub[-1][0] + ch
+                    sub[-1] = (head, cc, hh, bg) if bg is not None else (head, cc, hh)
+                elif bg is not None:
+                    sub.append((ch, cc, hh, bg))
                 else:
                     sub.append((ch, cc, hh))
-            if any(cc is not None or hh is not None for _, cc, hh in sub):
+            hot = any(r[1] is not None or r[2] is not None
+                      or (len(r) > 3 and r[3] is not None) for r in sub)
+            if hot:
                 self.screen.add(Text.rich(row, sf_col, sub,
                                           intensity=intens, role=role))
             else:
-                self.screen.add(Text(row, sf_col, "".join(t for t, _, _ in sub),
+                self.screen.add(Text(row, sf_col, "".join(r[0] for r in sub),
                                      intens, role=role))
 
     def _emit_listitem(self, a, content, runs=None):
@@ -3022,7 +3106,9 @@ class _DTLParser(HTMLParser):
         used = 0
         pending_space = False
         started = False
-        for text, color, hilite, _ in runs:
+        for run in runs:
+            text, color, hilite = run[0], run[1], run[2]
+            bg = run[4] if len(run) > 4 else None
             parts = text.split()
             has_lead = text[:1].isspace()
             has_trail = text[-1:].isspace()
@@ -3039,7 +3125,8 @@ class _DTLParser(HTMLParser):
             if not piece:
                 break
             used += len(piece)
-            out.append((piece, color, hilite))
+            out.append((piece, color, hilite, bg) if bg is not None
+                       else (piece, color, hilite))
         return out or [("", None, None)]
 
     def _emit_divider(self, a, content, runs=None):
@@ -3073,7 +3160,8 @@ class _DTLParser(HTMLParser):
         if runs:
             content = "".join(r[0] for r in runs)
         rich = (self._collapse_runs(runs, span)
-                if typ == "text" and runs and any(r[1] or r[2] for r in runs) else None)
+                if typ == "text" and runs and any(
+                    r[1] or r[2] or (len(r) > 4 and r[4]) for r in runs) else None)
         # SOLID is a GE line here — the one divider whose SOLID is graphic (#125).
         _emit_div(self.screen, row, start, span, typ, content, fmt,
                   graphic_solid=True, runs=rich)
@@ -3232,6 +3320,7 @@ class _DTLParser(HTMLParser):
             # on a <dtafld>: colour, intensity (HIGH / LOW→normal / NON→non-display)
             # and highlight (underscore / blink / reverse).
             "color": self._color(a),
+            "background": self._background(a),
             "intensity": self._cell_intensity(a.get("intens")),
             "highlight": self._hilite(a),
             "outline": self._outline(a),   # OUTLINE box lines on the cells
@@ -3512,6 +3601,7 @@ class _DTLParser(HTMLParser):
                                          DisplayIntensity.NON_DISPLAY if hidden
                                          else intensity,
                                          color=c.get("color"),
+                                         background=c.get("background"),
                                          highlight=c.get("highlight"), role="cell",
                                          help=c.get("help"), outline=c.get("outline")))
                 else:
@@ -3523,7 +3613,8 @@ class _DTLParser(HTMLParser):
                         # otherwise carry HIGH/normal intensity onto the field.
                         intensity=DisplayIntensity.NORMAL if hidden else intensity,
                         hidden=hidden,
-                        color=c.get("color"), highlight=c.get("highlight"),
+                        color=c.get("color"), background=c.get("background"),
+                        highlight=c.get("highlight"),
                         role="cell", help=c.get("help"), pad=c.get("pad"),
                         outline=c.get("outline"),
                         # Record which model row this input cell is on, so the
@@ -3712,11 +3803,15 @@ class _DTLParser(HTMLParser):
         # emphasis on both mono (intensified field) and colour (white). A <hp>
         # *phrase within* a line keeps its SA colour/highlight run (mixed → >1 run).
         whole_hp = runs is not None and len(runs) == 1
+        whole_bg = None
         if whole_hp:
             role = "emphasis"
             # A whole-line <hp> renders as one plain emphasised Text; honour an
             # explicit INTENS (e.g. NON → non-display) but default to CUA HIGH.
+            # BGCOLOR paints the line; an explicit COLOR still yields to the
+            # emphasis role, as it always has.
             emph = runs[0][3] or DisplayIntensity.HIGH
+            whole_bg = runs[0][4] if len(runs[0]) > 4 else None
             runs = None
         else:
             emph = _intensity(a)
@@ -3754,7 +3849,7 @@ class _DTLParser(HTMLParser):
             row = max(row, self.screen.depth - 1 - len(lines))
             for i, ln in enumerate(lines):
                 self.screen.add(Text(row + i, col, ln, DisplayIntensity.NORMAL,
-                                     role=role))
+                                     role=role, background=whole_bg))
             ctx["row"] = row + len(lines)
             return
         if caution:
@@ -3764,7 +3859,8 @@ class _DTLParser(HTMLParser):
             if ctx is not None:
                 ctx["row"] = row + 1
             self._emit_flow_lines(text, row + 1, col, ctx, role=role,
-                                  intensity=DisplayIntensity.HIGH)
+                                  intensity=DisplayIntensity.HIGH,
+                                  background=whole_bg)
             return
         if runs is not None:
             # A phrase carrying non-normal INTENS (HIGH/NON) can't ride an SA run,
@@ -3776,13 +3872,12 @@ class _DTLParser(HTMLParser):
                 self._emit_flow_runs_intens(runs, row, col, ctx, role)
             else:
                 # Flowed text with inline <hp>: keep each phrase's colour/highlight
-                # across the word-wrap (SA runs per line), dropping the unused 4th
-                # (intensity) field so the existing 3-tuple path is untouched.
-                self._emit_flow_runs([(t, c, h) for t, c, h, _ in runs],
-                                     row, col, ctx, role)
+                # (and BGCOLOR, when set) across the word-wrap. Intensity is
+                # dropped; a run with no background stays a 3-tuple.
+                self._emit_flow_runs(_sa_runs(runs), row, col, ctx, role)
             return
         self._emit_flow_lines(text, row, col, ctx, role=role, intensity=emph,
-                              offset=p_offset)
+                              offset=p_offset, background=whole_bg)
         # A TOPINST is followed by a blank line (COMPACT suppresses it).
         if tag == "topinst" and ctx is not None and not _bool_attr(a, "compact"):
             ctx["row"] += 1
@@ -3803,12 +3898,12 @@ class _DTLParser(HTMLParser):
         col += self._opt_int(a.get("indent"), 0)
         heading = (a.get("text") or "Note:").strip()
         h_int = _intensity(a, "intens")
-        h_col, h_hil = self._text_colour(a), self._hilite(a)
+        h_col, h_hil, h_bg = self._text_colour(a), self._hilite(a), self._background(a)
         head = heading + " "
         if tag == "nt":
             # Heading on the first line; body wrapped and hung under the text.
             self.screen.add(Text(row, col, heading, h_int, color=h_col,
-                                 highlight=h_hil, role="text"))
+                                 background=h_bg, highlight=h_hil, role="text"))
             body_col = col + len(head)
             lines = _wrap(text, max(1, self.screen.width - body_col - 1)) \
                 if text else []
@@ -3827,10 +3922,13 @@ class _DTLParser(HTMLParser):
             if i == 0 and (h_col or h_hil):   # colour just the heading run
                 runs = [(ln[:len(head)], h_col, h_hil), (ln[len(head):], None, None)]
                 self.screen.add(Text.rich(row, col, [r for r in runs if r[0]],
-                                          intensity=h_int, role="text"))
+                                          intensity=h_int, role="text",
+                                          background=h_bg))
             else:
+                # BGCOLOR with no COLOR/HILITE is still the heading's fill; a
+                # wrapped continuation is body text and keeps the default.
                 self.screen.add(Text(row + i, col, ln, DisplayIntensity.NORMAL,
-                                     role="text"))
+                                     role="text", background=h_bg if i == 0 else None))
         if ctx is not None:
             ctx["row"] = row + len(lines)
 
@@ -3857,6 +3955,7 @@ class _DTLParser(HTMLParser):
         self._da["attrs"][ch] = {
             "type": str(a.get("type", "char")).strip().lower(),
             "color": self._color(a),
+            "background": self._background(a),
             "hilite": self._hilite(a),
             # INTENS HIGH/LOW→normal/NON→non-display (same as a <lstcol> cell).
             "intens": self._cell_intensity(a.get("intens")),
@@ -3946,7 +4045,8 @@ class _DTLParser(HTMLParser):
                 row=row, col=col, length=max(1, len(content)), default="",
                 intensity=DisplayIntensity.NORMAL if hidden else spec["intens"],
                 hidden=hidden, numeric=spec["numeric"], pad=spec["pad"],
-                color=spec["color"], highlight=spec["hilite"],
+                color=spec["color"], background=spec.get("background"),
+                highlight=spec["hilite"],
                 outline=spec["outline"],
                 # CAPS=ON|IN|OUT folds typed input to upper (recorded on the field
                 # like a <lstcol CAPS=ON> cell); SKIP=ON is an autoskip/auto-advance
@@ -3963,7 +4063,8 @@ class _DTLParser(HTMLParser):
             elif spec["just"] == "left":
                 text = content.strip().ljust(len(content))
             self.screen.add(Text(row, col, text, spec["intens"],
-                                 color=spec["color"], highlight=spec["hilite"],
+                                 color=spec["color"], background=spec.get("background"),
+                                 highlight=spec["hilite"],
                                  outline=spec["outline"]))
 
     def _add_field(self, a, content, tag, name, description=None):
@@ -4067,7 +4168,8 @@ class _DTLParser(HTMLParser):
             # Translate the internal value to its displayed form (<xlatl>/<xlati>).
             value = self._translate_out(name, value)
             self.screen.add(Text(row, fldcol, str(value)[:length].ljust(length),
-                                 _intensity(a), color=self._color(a), role="cell",
+                                 _intensity(a), color=self._color(a),
+                                 background=self._background(a), role="cell",
                                  outline=self._outline(a)))
             self._attach_scrfld(name, row, fldcol, length, ctx)
             return None
@@ -4084,7 +4186,9 @@ class _DTLParser(HTMLParser):
             cursor=_bool_attr(a, "cursor"),
             mdt=_bool_attr(a, "mdt", default=True),
             # DTL COLOR= colours the entry field; else its CUA role (turquoise).
+            # BGCOLOR paints the field's background (or reverse-video fill).
             color=self._color(a),
+            background=self._background(a),
             role="field",
             highlight=self._hilite(a),
             # OUTLINE box lines; a field's own value wins over the <dtacol>'s default.
@@ -4655,6 +4759,7 @@ class _DTLParser(HTMLParser):
         # row; otherwise each part takes its CUA role colour — as on real ISPF the
         # number, keyword, and description are white, turquoise, and green.
         explicit = self._color(a) or sf.get("color")
+        explicit_bg = self._background(a) or sf.get("background")
         rnum, rname, rdesc = ("unavail", "unavail", "unavail") if unavail \
             else ("num", "name", "desc")
         num_int = DisplayIntensity.NORMAL if unavail else sf["numintensity"]
@@ -4669,7 +4774,7 @@ class _DTLParser(HTMLParser):
             mark = Field(
                 row=row, col=sf["numcol"] + gx, length=1,
                 name=(a.get("name") or f'{sf["name"]}{sf["count"]}') or None,
-                color=explicit, role="field",
+                color=explicit, background=explicit_bg, role="field",
                 pad=sf.get("pad"), outline=sf.get("outline"),
             )
             self.screen.add(mark)
@@ -4680,7 +4785,8 @@ class _DTLParser(HTMLParser):
                 # it. Its name is the SELFLD's NAME (per the CHOICE reference).
                 self.screen.add(Field(
                     row=row, col=sf["inputcol"] + gx, length=sf["entwidth"],
-                    name=sf["name"] or None, color=explicit, role="field",
+                    name=sf["name"] or None, color=explicit, background=explicit_bg,
+                    role="field",
                     pad=sf.get("pad"), outline=sf.get("outline")))
             # SINGLE choices are numbered "N." (number + period); a MENU/explicit
             # field uses the bare number padded to numwidth. SELFMT=END right-
@@ -4693,7 +4799,8 @@ class _DTLParser(HTMLParser):
             else:
                 num_text = num.ljust(sf["numwidth"])
             self.screen.add(Text(row, sf["numcol"] + gx, num_text,
-                                 num_int, color=explicit, role=rnum))
+                                 num_int, color=explicit, background=explicit_bg,
+                                 role=rnum))
         # A MULTI choice's NAME is the field identifier (used to read the mark
         # back), not display text — the row is just the mark + description. A
         # single/menu choice shows its keyword.
@@ -4701,7 +4808,7 @@ class _DTLParser(HTMLParser):
         show_name = bool(name) and not sf.get("multi")
         if show_name:
             self.screen.add(Text(row, sf["namecol"] + gx, name, color=explicit,
-                                 role=rname))
+                                 background=explicit_bg, role=rname))
         # Description column: a standard single-choice, or any choice with no
         # visible keyword (auto grid), hugs the number/mark; a keyworded grid uses
         # the far description column.
@@ -4718,13 +4825,14 @@ class _DTLParser(HTMLParser):
         # description) and the internal keyword/description gap are both preserved.
         desc_text = re.sub(r"^\s*\n\s*", "", content) if "\n" in content else content
         desc_text = desc_text.rstrip()
-        self.screen.add(Text(row, desccol, desc_text, color=explicit, role=rdesc))
+        self.screen.add(Text(row, desccol, desc_text, color=explicit,
+                             background=explicit_bg, role=rdesc))
         # A <chofld> lays out an input field just past the description, with its own
         # description on the line below (see Figure 96 in the DTL guide).
         extra = 0
         if chofld is not None:
             extra = self._emit_chofld(chofld, chofld_desc, row, desccol,
-                                      len(desc_text), explicit)
+                                      len(desc_text), explicit, explicit_bg)
         if sf.get("choicecols", 1) > 1:
             # In grid mode the next choice computes its own (row, column); just track
             # the deepest row used so the flow resumes below the whole grid.
@@ -4793,7 +4901,8 @@ class _DTLParser(HTMLParser):
             _emit_div(self.screen, row, start, width, "text", text, fmt)
         sf["row"] = row + 1
 
-    def _emit_chofld(self, a, description, row, desccol, desclen, color):
+    def _emit_chofld(self, a, description, row, desccol, desclen, color,
+                     background=None):
         """Lay out a <chofld> (choice data field): an input (or output) field just
         past the choice description, with the field's own description — if any — on
         the line below, indented to the description column (per Figure 96 in the DTL
@@ -4816,7 +4925,9 @@ class _DTLParser(HTMLParser):
             value = self._translate_out(name, self._subs.get((name or "").upper())
                                         or a.get("init", ""))
             self.screen.add(Text(row, fldcol, str(value)[:length].ljust(length),
-                                 color=self._color(a) or color, role="cell",
+                                 color=self._color(a) or color,
+                                 background=self._background(a) or background,
+                                 role="cell",
                                  outline=self._outline(a)))
         else:
             self.screen.add(Field(
@@ -4824,7 +4935,8 @@ class _DTLParser(HTMLParser):
                 default=a.get("init", ""),
                 numeric=self._resolve_numeric(a, name),
                 hidden=str(a.get("display", "yes")).strip().lower() == "no",
-                color=self._color(a) or color, role="field",
+                color=self._color(a) or color,
+                background=self._background(a) or background, role="field",
                 highlight=self._hilite(a), outline=self._outline(a),
                 help=self._field_help(a), pad=self._pad_char(a),
                 # AUTOTAB=YES: cursor auto-advance on fill (client behaviour, no
@@ -4843,7 +4955,7 @@ class _DTLParser(HTMLParser):
                 span = length - len(desc)
                 off = span // 2 if align == "center" else span
             self.screen.add(Text(row + 1, desccol + off, desc, color=color,
-                                 role="desc"))
+                                 background=background, role="desc"))
             return 1
         return 0
 
