@@ -90,9 +90,20 @@ def test_erase_input_is_a_write_with_eua():
 
 
 def test_erase_input_wcc_resets_mdt_and_restores_keyboard():
-    wcc = Screen().render_erase_input()[1]
+    data = Screen().render_erase_input()
+    assert data == Screen().render_erase_input(keyboard_restore=True)
+    wcc = data[1]
     assert wcc & 0x02                           # keyboard restore
     assert wcc & 0x01                           # reset-MDT (cleared fields are unmodified)
+
+
+def test_erase_input_can_keep_the_keyboard_locked():
+    locked = Screen().render_erase_input(keyboard_restore=False)
+    opened = Screen().render_erase_input()
+    assert not (locked[1] & 0x02)               # keyboard stays locked
+    assert locked[1] & 0x01                     # MDTs are still reset
+    assert locked[0] == WRITE
+    assert locked[2:] == opened[2:]             # same EUA; only the WCC differs
 
 
 def test_erase_input_positions_at_top_and_erases_around():

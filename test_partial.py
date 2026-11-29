@@ -29,10 +29,37 @@ def test_partial_uses_write_not_erase_write():
 def test_partial_wcc_restores_keyboard_but_keeps_mdt():
     # WCC bits: 0x40 base, 0x02 keyboard-restore, 0x01 reset-MDT. A partial update
     # unlocks the keyboard but must NOT reset MDTs, or the user's typed (still
-    # modified) input would stop being returned.
-    wcc = _wcc(Screen().render_partial([Text(2, 25, "HI")]))
-    assert wcc & 0x02                       # keyboard restore
+    # modified) input would stop being returned. The default stays unlocked so
+    # the ISPF short-message path is unchanged (#404).
+    data = Screen().render_partial([Text(2, 25, "HI")])
+    explicit = Screen().render_partial([Text(2, 25, "HI")], keyboard_restore=True)
+    assert data == explicit
+    wcc = _wcc(data)
+    assert wcc == 0x42                      # reset bit + keyboard restore
     assert not (wcc & 0x01)                 # reset-MDT NOT set
+
+
+def test_partial_can_keep_the_keyboard_locked():
+    # An animation frame clears keyboard-restore and still leaves MDTs alone.
+    locked = Screen().render_partial([Text(2, 25, "HI")], keyboard_restore=False)
+    unlocked = Screen().render_partial([Text(2, 25, "HI")])
+    assert _wcc(locked) == 0x40             # reset bit only: keyboard stays locked
+    assert not (_wcc(locked) & 0x01)        # MDTs still not reset
+    assert locked[0] == WRITE
+    assert locked[2:] == unlocked[2:]       # the same patch; only the WCC differs
+
+
+def test_partial_sound_alarm_can_be_overridden_per_record():
+    scr = Screen()
+    scr.sound_alarm = True
+    assert _wcc(scr.render_partial([Text(0, 0, "X")])) & 0x04
+    quiet = scr.render_partial([Text(0, 0, "X")], sound_alarm=False)
+    assert not (_wcc(quiet) & 0x04)
+    assert _wcc(quiet) & 0x02               # keyboard still restored by default
+    beep = Screen().render_partial([Text(0, 0, "X")], sound_alarm=True,
+                                   keyboard_restore=False)
+    assert _wcc(beep) & 0x04
+    assert not (_wcc(beep) & 0x02)
 
 
 def test_partial_contains_the_item_and_cursor():
@@ -77,6 +104,9 @@ def test_update_menu_message_is_a_partial_write():
     assert sock.sent[0] == WRITE
     assert ERASE_WRITE not in sock.sent
     assert "INVALID OPTION: ZZ".encode("cp037") in sock.sent
+    # The short-message path still unlocks the keyboard and leaves MDTs alone.
+    assert sock.sent[1] & 0x02
+    assert not (sock.sent[1] & 0x01)
 
 
 def test_update_menu_message_positions_cursor_on_command_field():
