@@ -26,11 +26,13 @@ from ds3270 import (
     SBA,
     SF,
     SA,
+    MF,
     IC,
     SessionContext,
     encode_pack_addr,
     field_attribute,
     iac_escape,
+    sba_modify_field,
     write_control_character,
     to_ebcdic,
 )
@@ -245,6 +247,50 @@ def _emit_field_start(buf: bytearray, fa: int,
     for xa_type, xa_value in pairs:
         buf.append(xa_type)
         buf.append(xa_value)
+
+
+def _mf_pairs(fa, color, highlight, background, outline, bgcolor: bool):
+    """Type/value pairs for a Modify Field order.
+
+    Same omission rules as :func:`_emit_field_start`: ``Color.DEFAULT``,
+    ``Highlight.DEFAULT``, and ``Outline.NONE`` are left out, and a background
+    is XA 0x45 only when ``bgcolor`` is set (otherwise the reverse-video
+    fallback). ``fa``, when given, is the basic field attribute (type 0xC0).
+    An empty result is rejected — MF with no pairs is not a valid order.
+    """
+    color, highlight, background = _resolve_background(
+        color, highlight, background, bgcolor)
+    pairs = []
+    if fa is not None:
+        pairs.append((XA_BASIC, fa))
+    if color is not None and color != Color.DEFAULT:
+        pairs.append((XA_FOREGROUND, color.value))
+    if background is not None:
+        pairs.append((XA_BACKGROUND, background.value))
+    if highlight is not None and highlight != Highlight.DEFAULT:
+        pairs.append((XA_HIGHLIGHT, highlight.value))
+    if outline is not None and outline != Outline.NONE:
+        pairs.append((XA_OUTLINING, outline.value))
+    if not pairs:
+        raise ValueError("Modify Field requires at least one attribute pair")
+    return pairs
+
+
+def emit_modify_field(buf: bytearray, row: int, col: int, cols: int = 80, *,
+                      fa=None, color=None, highlight=None, background=None,
+                      outline=None, bgcolor: bool = False) -> None:
+    """Append ``SBA`` + ``MF`` for the field-attribute cell at ``(row, col)``.
+
+    The order carries the field attribute and the extended pairs that are
+    actually set. No data bytes are written, so a partial Write or a frame
+    built from this leaves the field's text in place. A 0xFF colour (true
+    white) is escaped when the finished record is framed.
+    """
+    buf.extend(sba_modify_field(
+        row, col,
+        _mf_pairs(fa, color, highlight, background, outline, bgcolor),
+        cols,
+    ))
 
 
 def _emit_attr_runs(buf: bytearray, runs, base_color: Optional[Color],
@@ -875,6 +921,100 @@ def _paint_item(item, buf, *, color, cols, rows, code_page, bgcolor):
     item.render(buf, **kw)
 
 
+def _modify_address(target, cols: int) -> Tuple[int, int]:
+    """The field-attribute cell of an item, a ``(row, col)`` pair, or a linear
+    buffer address."""
+    if isinstance(target, int) and not isinstance(target, bool):
+        if target < 0:
+            raise ValueError("Modify Field address out of range")
+        return divmod(target, cols)
+    if isinstance(target, tuple):
+        if (len(target) != 2
+                or any(isinstance(n, bool) or not isinstance(n, int) for n in target)):
+            raise ValueError("Modify Field target must be (row, col)")
+        return target
+    row = getattr(target, "row", None)
+    col = getattr(target, "col", None)
+    if (isinstance(row, bool) or isinstance(col, bool)
+            or not isinstance(row, int) or not isinstance(col, int)):
+        raise TypeError(
+            "Modify Field target must be a screen item, (row, col), or a buffer address")
+    return row, col
+
+
+def _shared_modify_spec(attrs, fa, color, highlight, background, outline):
+    """The attributes applied to every target, or ``None`` to use each item's own.
+
+    ``attrs`` is a dict of the same keys as the keyword arguments. A keyword
+    that is not ``None`` overrides the dict. An empty result means "no shared
+    attributes were given".
+    """
+    spec = {}
+    if attrs is not None:
+        if not isinstance(attrs, dict):
+            raise TypeError("Modify Field attrs must be a dict")
+        unknown = set(attrs) - {"fa", "color", "highlight", "background", "outline"}
+        if unknown:
+            raise ValueError("invalid Modify Field attribute " + sorted(unknown)[0])
+        spec.update(attrs)
+    for key, val in (("fa", fa), ("color", color), ("highlight", highlight),
+                     ("background", background), ("outline", outline)):
+        if val is not None:
+            spec[key] = val
+    return spec or None
+
+
+def _attrs_for_target(target, spec):
+    """Shared ``spec``, or the attributes carried on the item itself.
+
+    A bare address has no attributes of its own; the caller has to pass them.
+    """
+    if spec is not None:
+        return spec
+    if isinstance(target, (int, tuple)):
+        raise ValueError("Modify Field requires at least one attribute pair")
+    return {
+        "fa": getattr(target, "fa", None),
+        "color": getattr(target, "color", None),
+        "highlight": getattr(target, "highlight", None),
+        "background": getattr(target, "background", None),
+        "outline": getattr(target, "outline", None),
+    }
+
+
+@dataclass
+class ModifyField:
+    """An in-place change to the field attribute at ``(row, col)`` (SBA + MF).
+
+    Rendering appends a Modify Field order and no data bytes, so a partial
+    Write of one of these — or a frame played by the scheduler — retints or
+    re-highlights the field and leaves its text where it is. ``fa`` is the
+    basic field attribute (type 0xC0); colour, highlight, background, and
+    outline are the extended pairs. ``Color.DEFAULT``, ``Highlight.DEFAULT``,
+    and ``Outline.NONE`` are omitted, matching Start Field Extended.
+    """
+
+    row: int
+    col: int
+    fa: Optional[int] = None
+    color: Optional[Color] = None
+    highlight: Optional[Highlight] = None
+    background: Optional[Color] = None
+    outline: Optional[Outline] = None
+
+    def render(self, buf: bytearray, color: bool = False, cols: int = 80,
+               rows: int = 24, code_page: str = None, bgcolor: bool = False) -> None:
+        # ``color``, ``rows``, and ``code_page`` match the item-render signature
+        # used by partial Writes. An explicit modify is emitted even when the
+        # terminal flag is mono — the caller named the attributes to change.
+        # Background still follows ``bgcolor`` (#405).
+        emit_modify_field(
+            buf, self.row, self.col, cols,
+            fa=self.fa, color=self.color, highlight=self.highlight,
+            background=self.background, outline=self.outline, bgcolor=bgcolor,
+        )
+
+
 @dataclass
 class Screen:
     """An ordered collection of screen items that renders to a 3270 data stream."""
@@ -1301,6 +1441,48 @@ class Screen:
             _emit_sba(buf, cursor_at[0], cursor_at[1], self.width)
             buf.append(IC)
         return _frame_record(buf)
+
+    def render_modify(self, items_or_addrs, attrs=None, *,
+                      fa=None, color=None, highlight=None,
+                      background=None, outline=None,
+                      keyboard_restore: bool = True,
+                      sound_alarm: Optional[bool] = None,
+                      session: "Optional[SessionContext]" = None,
+                      bgcolor: bool = None) -> bytes:
+        """Render a plain Write that changes field attributes in place.
+
+        Each target is a screen item (its ``row``/``col`` is the field-attribute
+        cell), a ``(row, col)`` pair, or a linear buffer address. The record is
+        ``WRITE`` + WCC + one ``SBA`` + ``MF`` per target and contains no field
+        data, so the text stays on the screen. The WCC does not reset MDTs.
+
+        ``attrs`` is a dict of ``fa`` / ``color`` / ``highlight`` / ``background``
+        / ``outline`` applied to every target; a keyword that is not ``None``
+        overrides the dict. With no shared attributes, each item supplies its
+        own. ``Color.DEFAULT`` and ``Highlight.DEFAULT`` are omitted, as for
+        SFE, and an empty pair list is rejected. Background is XA 0x45 when the
+        terminal supports it and the reverse-video fallback otherwise (#405).
+
+        ``keyboard_restore`` defaults to True, matching :meth:`render_partial`.
+        An animation frame passes False; :func:`session.play_frames` restores
+        the keyboard on the last frame. The record is IAC-escaped (#402), so a
+        true-white ``0xFF`` colour stays data.
+        """
+        spec = _shared_modify_spec(attrs, fa, color, highlight, background, outline)
+        targets = list(items_or_addrs)
+        if not targets:
+            raise ValueError("Modify Field requires at least one field")
+        items = []
+        for target in targets:
+            row, col = _modify_address(target, self.width)
+            items.append(ModifyField(row, col, **_attrs_for_target(target, spec)))
+        return self.render_partial(
+            items,
+            keyboard_restore=keyboard_restore,
+            sound_alarm=sound_alarm,
+            session=session,
+            bgcolor=bgcolor,
+        )
 
     def render_erase_input(self, cursor_at: Optional[Tuple[int, int]] = None,
                            keyboard_restore: bool = True,

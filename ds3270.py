@@ -206,6 +206,23 @@ EOR = 0xEF
 SBA = 0x11
 SF = 0x1D
 IC = 0x13
+# Modify Field: change the field attribute and extended attributes at the
+# current buffer address (the field-attribute cell) without rewriting the
+# field's data. The order is a count byte plus (type, value) pairs — the same
+# types SFE uses (0xC0 field attribute, 0x41 highlight, 0x42 foreground,
+# 0x45 background, 0xC2 outlining). Precede it with SBA.
+MF = 0x2C
+
+# Attribute types a Modify Field order may carry. Anything else is rejected
+# rather than put on the wire as a pair the terminal would fault.
+_MF_TYPES = frozenset({
+    0xC0,   # 3270 field attribute
+    0x41,   # extended highlighting
+    0x42,   # foreground colour
+    0x43,   # character set
+    0x45,   # background colour
+    0xC2,   # field outlining
+})
 
 
 def iac_escape(data: bytes) -> bytes:
@@ -221,6 +238,51 @@ def iac_escape(data: bytes) -> bytes:
 # render (screen) and the inbound reply parser below, so the order byte is
 # defined once (#375).
 SA = 0x28
+
+
+def _mf_order(pairs) -> bytes:
+    """Encode a Modify Field order: ``MF``, pair count, then type/value pairs.
+
+    ``pairs`` must be a non-empty sequence of ``(type, value)`` bytes. An empty
+    list, a malformed pair, a type outside :data:`_MF_TYPES`, or a value outside
+    0..255 is rejected. The order carries no field data.
+    """
+    try:
+        pair_list = list(pairs)
+    except TypeError:
+        raise ValueError(
+            "Modify Field pairs must be a sequence of (type, value)") from None
+    if not pair_list:
+        raise ValueError("Modify Field requires at least one attribute pair")
+    if len(pair_list) > 255:
+        raise ValueError("Modify Field pair count exceeds 255")
+    body = bytearray([MF, len(pair_list)])
+    for pair in pair_list:
+        try:
+            if isinstance(pair, (str, bytes)) or len(pair) != 2:
+                raise ValueError
+            typ, val = pair
+        except (TypeError, ValueError):
+            raise ValueError(
+                "invalid Modify Field pair; expected (type, value)") from None
+        if (isinstance(typ, bool) or isinstance(val, bool)
+                or not isinstance(typ, int) or not isinstance(val, int)
+                or typ not in _MF_TYPES or not 0 <= val <= 255):
+            raise ValueError("invalid Modify Field attribute type or value")
+        body.append(typ)
+        body.append(val)
+    return bytes(body)
+
+
+def sba_modify_field(row: int, col: int, pairs, cols: int = 80) -> bytes:
+    """``SBA`` to the field-attribute cell plus a Modify Field order.
+
+    ``pairs`` is validated by :func:`_mf_order`. The result positions the
+    buffer at ``(row, col)`` and updates only the named attributes; it contains
+    no field data, so the field's text is left as it is. Callers that frame a
+    Write append this to the record body and IAC-escape the finished record.
+    """
+    return bytes([SBA]) + encode_pack_addr(row, col, cols) + _mf_order(pairs)
 
 
 # AID (attention identifier) byte -> key name. Pure codec vocabulary: the first
