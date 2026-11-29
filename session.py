@@ -40,7 +40,7 @@ from ds3270 import (
 )
 from screen import Color, Field, Highlight, Screen, Text, with_keyboard_restore
 from dtl import load_panel, load_message_member
-from effects import addressable_canvas, demo_frames, frame_window
+from effects import addressable_canvas, attention_frames, demo_frames, frame_window
 
 
 # Credentials — keys are uppercase userids
@@ -185,19 +185,56 @@ def _send_record(transport, data, *, send_data):
         send(data)
 
 
+def attention(transport, screen, item, *, alarm=True, highlight=Highlight.BLINK,
+              color=None, ctx=None, partial=False, cursor_at=None,
+              pulse=None, steps=2, play=True, fps=10):
+    """Sound the alarm, highlight ``item``, and optionally pulse it (#412).
+
+    ``alarm`` sets the WCC sound-alarm bit on the record that paints the text
+    and applies ``highlight`` (blink, or reverse). A quiet message — INFO, or
+    any ``<msg>`` whose :meth:`MessageCatalog.alarm` is false — is left plain
+    and does not beep.
+
+    When the terminal can take Modify Field (``color``) and ``alarm`` is set,
+    two or three further frames change the highlight and colour without
+    rewriting the text. :func:`play_frames` sends them and restores the
+    keyboard on the last one. ``play`` false, or a terminal with no colour,
+    skips that pulse: the one alarm record is sent and it restores the
+    keyboard itself.
+    """
+    if ctx is None:
+        ctx = current_session()
+    if color is None:
+        color = bool(ctx.color)
+    frames = attention_frames(
+        screen, item, alarm=alarm, highlight=highlight, color=color,
+        session=ctx, partial=partial, cursor_at=cursor_at, pulse=pulse,
+        steps=steps)
+    if play and len(frames) > 1:
+        play_frames(transport, frames, fps=fps, sleep=time.sleep)
+    else:
+        data = frames[0]
+        print("TX:", binascii.hexlify(data))
+        transport.send(data)
+    return screen
+
+
 def send_tso_logon(transport, error_msg: str = None, model=None, alarm=False,
                    ctx: SessionContext = None):
     """Send the z/OS TSO/E LOGON panel, rendered from panels/logon.dtl. On a
     colour terminal the panel's declared colours are emitted and a logon error
     is shown in red. ``alarm`` sounds the terminal alarm (an error message whose
-    <msg> asks for it, e.g. a bad password), the way real ISPF beeps on error."""
+    <msg> asks for it, e.g. a bad password), the way real ISPF beeps on error.
+    An alarm blinks that line; a colour terminal then gets a short pulse."""
     color = ctx.color if ctx is not None else _wants_color(model)
     screen = load_panel("logon")
     if error_msg:
         col = max(0, (80 - len(error_msg)) // 2)
-        screen.add(Text(19, col, error_msg, DisplayIntensity.HIGH,
-                        color=Color.RED if color else None))
-        screen.sound_alarm = alarm
+        item = Text(19, col, error_msg, DisplayIntensity.HIGH,
+                    color=Color.RED if color else None)
+        screen.add(item)
+        attention(transport, screen, item, alarm=alarm, color=color, ctx=ctx)
+        return screen
     _send_screen(transport, screen, color=color, ctx=ctx)
     return screen
 
@@ -208,10 +245,12 @@ def send_ispf_menu(transport, userid: str, short_msg: str = None,
     time_str = datetime.now().strftime("%H:%M")
     screen = load_panel("ispf", ZUSER=userid.ljust(8), ZTIME=time_str)
     if short_msg:
-        screen.add(Text(2, 25, short_msg[:54], DisplayIntensity.HIGH))
         # A menu message is always an error (INVALID OPTION / NOT YET
-        # IMPLEMENTED); real ISPF sounds the alarm on it, as the logon errors do.
-        screen.sound_alarm = True
+        # IMPLEMENTED). attention() beeps and blinks it, as the logon errors do.
+        item = Text(2, 25, short_msg[:54], DisplayIntensity.HIGH)
+        screen.add(item)
+        attention(transport, screen, item, alarm=True, ctx=ctx)
+        return screen
     _send_screen(transport, screen, ctx=ctx)
     return screen
 
@@ -234,12 +273,16 @@ def _update_menu_message(transport, screen, short_msg, ctx: SessionContext = Non
         ctx = current_session()
     text = (short_msg or "")[:_MENU_MSG_WIDTH].ljust(_MENU_MSG_WIDTH)
     msg_item = Text(_MENU_MSG_ROW, _MENU_MSG_COL, text, DisplayIntensity.HIGH)
-    # Beep on an error message (like real ISPF), stay silent when clearing it.
-    screen.sound_alarm = bool(short_msg)
     cursor_at = None
     if screen.command_field is not None:
         cf = screen.command_field
         cursor_at = (cf.row, cf.col + 1)   # the command field's data start
+    if short_msg:
+        # Beep and blink the error. Clearing the line stays silent, below.
+        attention(transport, screen, msg_item, alarm=True, ctx=ctx,
+                  partial=True, cursor_at=cursor_at)
+        return
+    screen.sound_alarm = False
     data = screen.render_partial([msg_item], cursor_at=cursor_at, session=ctx)
     print("TX:", binascii.hexlify(data))
     transport.send(data)

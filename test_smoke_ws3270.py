@@ -1393,6 +1393,47 @@ def test_s3270_animation_frames_render_and_unlock_on_the_last():
     assert elapsed and max(elapsed) >= 1.5, (elapsed, out[-800:])
 
 
+def test_s3270_attention_pulse_keeps_the_message_and_unlocks():
+    """A Modify Field pulse beeps, then retints the message without erasing it.
+
+    Enter locks the keyboard. The alarm record paints the text; the next
+    Writes are Modify Field only, and the last one unlocks. The starter
+    screen is still there, so the pulse did not repaint the buffer. Back to
+    back (``fps=0``): no timed gap. Skipped when no s3270/ws3270 is installed.
+    """
+    _require_emulator()
+    from effects import attention_frames
+    from screen import Color, Screen, Text
+
+    screen = Screen()
+    item = Text(2, 1, "LOOK HERE", color=Color.RED)
+    screen.add(item)
+    frames = attention_frames(
+        screen, item, alarm=True, color=True, pulse=True, steps=2, partial=True)
+    port, thread, errors = _serve_animation(frames, fps=0)
+    out, trace = _drive_traced(port, [
+        "Wait(10,InputField)",
+        "Enter()",
+        "Wait(2,Unlock)",
+        "Ascii()",
+        "Quit()",
+    ], model="3279-2-E")
+    thread.join(5)
+    assert not errors, errors
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+    assert "Data stream error" not in trace
+    assert "LOOK HERE" in out, out[-1500:]
+    assert "READY" in out, out[-1500:]
+    assert "alarm" in trace, trace[-2500:]
+    assert trace.count("ModifyField") >= 2, trace[-2500:]
+
+    lock = trace.find("Keyboard lock(key_AID)")
+    restore = trace.find("Keyboard unlock(do_reset)", lock)
+    assert lock != -1 and restore != -1, trace[-2500:]
+    assert trace.find("ModifyField", lock) < restore, trace[-2500:]
+    assert "Keyboard unlock(do_reset)" not in trace[lock:trace.find("ModifyField", lock)]
+
+
 def test_s3270_effects_demo_renders_and_unlocks():
     """The EFFECTS command plays the demo and the keyboard is unlocked at the end.
 
