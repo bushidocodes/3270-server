@@ -174,3 +174,48 @@ def test_3270_client_is_not_treated_as_nvt():
     assert got_ew, "expected a 3270 ERASE/WRITE logon, not NVT"
     assert b"line-mode" not in bytes(buf)
     s.close()
+
+
+# ── unbounded input (#374) ───────────────────────────────────────────────────
+
+class _ScriptedSocket:
+    """In-memory socket: ``recv`` yields ``payload`` in order, then EOF.
+    Records how many bytes were actually read and everything the session sent."""
+
+    def __init__(self, payload: bytes):
+        self._payload = payload
+        self._off = 0
+        self.read = 0
+        self.sent = bytearray()
+
+    def settimeout(self, _timeout):
+        pass
+
+    def sendall(self, data):
+        self.sent += data
+
+    def recv(self, n):
+        if self._off >= len(self._payload):
+            return b""
+        chunk = self._payload[self._off:self._off + n]
+        self._off += len(chunk)
+        self.read += len(chunk)
+        return chunk
+
+
+def test_nvt_closes_when_newline_free_input_exceeds_buffer_cap(capsys):
+    """A client that streams bytes with no newline must not grow the NVT
+    accumulator without bound (#374). Once the buffer passes MAX_BUFFER_SIZE
+    the session logs and returns, and does not go on to run a command that
+    arrives only after the flood."""
+    flood = b"A" * (server.MAX_BUFFER_SIZE + 4096)
+    sock = _ScriptedSocket(flood + b"\nTIME\r\n")
+    server.run_nvt_session(sock)
+    # The loop reads at most one extra recv (1024) past the cap, matching the
+    # 3270 framing paths, then stops — it must not drain the rest of the flood.
+    assert sock.read <= server.MAX_BUFFER_SIZE + 1024
+    assert b"IKJ56650I" not in sock.sent
+    assert (
+        f"WARNING: client buffer exceeded {server.MAX_BUFFER_SIZE} bytes; "
+        "closing connection"
+    ) in capsys.readouterr().out
