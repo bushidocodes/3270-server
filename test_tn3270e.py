@@ -330,6 +330,32 @@ def test_header_seq_bytes_are_iac_escaped():
         assert record[5:] == bytes([ERASE_WRITE]) + b"SCREEN" + bytes([IAC])
 
 
+class _InboundSock:
+    """A fake socket that returns one preset chunk, then EOF."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def recv(self, n):
+        data, self._data = self._data, b""
+        return data
+
+
+@pytest.mark.parametrize("header", [
+    bytes([0x00, 0x00, 0x00, 0x00, 0x00]),  # 5-byte header, no 3270 payload
+    bytes([0x00]),                            # shorter than a header
+])
+def test_empty_tn3270e_3270_data_record_returns_none(header):
+    # next_event strips the 5-byte TN3270E header, so a record of length <= 5
+    # yields an empty payload. _parse_3270_reply indexes buffer[0] for the AID;
+    # the plain-socket path returns None for that empty record, and the
+    # TN3270E path must do the same instead of raising IndexError (#368).
+    from server import TN3270EStream, read_client_input
+
+    wire = header + bytes([IAC, EOR])
+    assert read_client_input(TN3270EStream(_InboundSock(wire))) is None
+
+
 def test_client_declining_responses_gets_no_response_flag(e_session):
     # A client that agrees an empty FUNCTIONS set gets plain no-response headers.
     leftover, _ = _negotiate_e(e_session, responses=False)
