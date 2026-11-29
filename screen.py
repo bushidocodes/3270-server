@@ -405,6 +405,25 @@ def _emit_sba(buf: bytearray, row: int, col: int, cols: int = 80) -> None:
     buf.extend(encode_pack_addr(row, col, cols))
 
 
+def _wrap_buffer_pos(row: int, col: int, cols: int, rows: int) -> Tuple[int, int]:
+    """Fold ``(row, col)`` into the circular presentation space.
+
+    The cell after the bottom-right cell is address 0, not ``cols*rows``. A field
+    whose data ends on that last cell would otherwise emit its terminator SBA at
+    linear address ``cols*rows`` (1920 on a 24x80 screen), which real terminals
+    reject as "SBA address 1920 > maximum 1919" and then drop the session. The
+    same wrap applies to a cursor parked on the first data cell when the field
+    attribute itself occupies the last cell. Positions already inside the buffer
+    are returned unchanged, so every other field encodes the same bytes.
+    """
+    addr = row * cols + col
+    size = cols * rows
+    if size > 0 and addr >= size:
+        addr %= size
+        return divmod(addr, cols)
+    return row, col
+
+
 def _emit_ra(buf: bytearray, stop: int, char_byte: int,
              cols: int = 80, rows: int = 24, ge: bool = False) -> None:
     """Repeat ``char_byte`` from the current buffer position up to (not
@@ -596,7 +615,9 @@ class Field:
     at ``col + 1`` and spans ``length`` characters. A protected terminator field
     is emitted immediately after the data so the input cannot bleed into the
     rest of the screen — exactly as the hand-written panels did. When
-    ``cursor`` is set, an ``IC`` order is placed at the data start.
+    ``cursor`` is set, an ``IC`` order is placed at the data start. The buffer
+    is circular, so a terminator or cursor past the last cell wraps around
+    (the cell after the bottom-right cell is address 0).
     """
 
     row: int
@@ -691,11 +712,14 @@ class Field:
         data = (self.designator + self.default) if self.designator else self.default
         buf.extend(_display(data.ljust(self.length, fill)[: self.length], code_page))
         if self.terminator:
-            _emit_sba(buf, self.row, self.col + 1 + self.length, cols)
+            trow, tcol = _wrap_buffer_pos(
+                self.row, self.col + 1 + self.length, cols, rows)
+            _emit_sba(buf, trow, tcol, cols)
             buf.append(SF)
             buf.append(field_attribute(protected=True))
         if self.cursor:
-            _emit_sba(buf, self.row, self.col + 1, cols)
+            crow, ccol = _wrap_buffer_pos(self.row, self.col + 1, cols, rows)
+            _emit_sba(buf, crow, ccol, cols)
             buf.append(IC)
 
 
