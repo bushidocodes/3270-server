@@ -66,6 +66,27 @@ def test_colored_text_emits_sfe_pair():
     assert out[i + 5] == Color.TURQUOISE.value
 
 
+def test_intensify_is_extended_highlight_f8():
+    assert Highlight.INTENSIFY.value == 0xF8
+    # Blink, reverse, and underscore keep the values already on the wire.
+    assert Highlight.BLINK.value == 0xF1
+    assert Highlight.REVERSE.value == 0xF2
+    assert Highlight.UNDERSCORE.value == 0xF4
+
+
+def test_message_line_blinks_or_intensifies_on_a_colour_terminal():
+    # A message line is an ordinary Text. Blink and intensify are extended
+    # highlights: present on a colour render, absent on mono, so a mono
+    # message line matches one with no highlight at all.
+    plain = Text(2, 25, "INVALID OPTION")
+    blink = Text(2, 25, "INVALID OPTION", highlight=Highlight.BLINK)
+    intense = Text(2, 25, "INVALID OPTION", highlight=Highlight.INTENSIFY)
+    assert bytes([XA_HIGHLIGHT, Highlight.BLINK.value]) in _render(blink, color=True)
+    assert bytes([XA_HIGHLIGHT, Highlight.INTENSIFY.value]) in _render(intense, color=True)
+    assert SFE not in _render(blink, color=False)
+    assert _render(intense, color=False) == _render(plain, color=False)
+
+
 def test_highlight_and_color_together_three_pairs():
     out = _render(Text(1, 0, "X", color=Color.RED, highlight=Highlight.REVERSE),
                   color=True)
@@ -314,6 +335,46 @@ def test_dtl_hilite_attribute():
         ' color="green" hilite="reverse">X</dtafld>')
     field = next(i for i in s.items if isinstance(i, Field))
     assert field.highlight is Highlight.REVERSE
+
+
+def test_dtl_hilite_intense_and_intens_alias():
+    # HILITE=INTENSE is extended highlight 0xF8. INTENS is the documented alias.
+    # Neither changes the mono stream: no extended highlight is in play there.
+    for name in ("intense", "INTENS", "Intense"):
+        marked = load_panel_src(
+            f'<dtafld datavar="u" hilite="{name}">X</dtafld>')
+        field = next(i for i in marked.items if isinstance(i, Field))
+        assert field.highlight is Highlight.INTENSIFY
+        plain = load_panel_src('<dtafld datavar="u">X</dtafld>')
+        assert marked.render(color=False) == plain.render(color=False)
+        assert bytes([XA_HIGHLIGHT, 0xF8]) in marked.render(color=True)
+        assert bytes([XA_HIGHLIGHT, 0xF8]) not in plain.render(color=True)
+
+    phrase = load_panel_src('<info>go <hp hilite="intens">NOW</hp> on</info>')
+    colour = phrase.render(color=True)
+    assert bytes([SA, XA_HIGHLIGHT, Highlight.INTENSIFY.value]) in colour
+    assert bytes([SA, XA_HIGHLIGHT, Highlight.INTENSIFY.value]) not in phrase.render(
+        color=False)
+
+
+def test_warning_line_blinks_attention_does_not():
+    # <warning> is the alarm line DTL can paint. <attention> stays plain so
+    # attention() (#412) can blink a session error without a second highlight.
+    warning = load_dtl(
+        '<panel width="50"><area><info><warning>Mind the gap.'
+        '</info></area></panel>')
+    line = next(t for t in warning.items if isinstance(t, Text)
+                and t.text.startswith("Warning:"))
+    assert line.highlight is Highlight.BLINK
+    assert bytes([XA_HIGHLIGHT, Highlight.BLINK.value]) in warning.render(color=True)
+    assert SFE not in warning.render(color=False)
+
+    attention = load_dtl(
+        '<panel width="50"><area><info><attention>Mind the gap.'
+        '</info></area></panel>')
+    ahead = next(t for t in attention.items if isinstance(t, Text)
+                 and t.text.startswith("Attention:"))
+    assert ahead.highlight is None
 
 
 def test_dtl_selfld_colors_choices():

@@ -6,10 +6,12 @@ one field can carry mixed colour — an emphasised keyword inside a line of text
 without being split into separate fields. SA is emitted only on a colour render;
 a mono render just concatenates the text, so it stays byte-for-byte unchanged.
 """
+from ds3270 import to_ebcdic
 from screen import (
-    Screen, Text, Color, Highlight,
-    SA, SFE, SF, XA_FOREGROUND, XA_HIGHLIGHT,
+    Screen, Text, Color, Highlight, Line, charset_run,
+    SA, SFE, SF, GE, XA_FOREGROUND, XA_HIGHLIGHT,
 )
+from structured_fields import CS_APL, CS_BASE, XA_CHARSET
 
 
 def _render(item, color=False):
@@ -110,6 +112,38 @@ def test_rich_skips_redundant_reset_when_last_run_is_default():
     out = _render(rich, color=True)
     assert out.count(bytes([SA, XA_FOREGROUND, 0x00])) == 1
     assert out.count(bytes([SA, XA_HIGHLIGHT, 0x00])) == 2
+
+
+def test_charset_run_selects_apl_and_resets():
+    # A line-drawing segment is SA 0x43 F1, the raw APL codes, then SA 0x43 00.
+    # No GE byte per cell. The reset is inside the field, before the text that
+    # follows, so the APL set does not bleed (#345).
+    rule = bytes([Line.HORIZONTAL.value, Line.TOP_LEFT.value])
+    rich = Text.rich(1, 0, [charset_run(rule), ("Z", Color.RED)])
+    out = _render(rich, color=True)
+    select = bytes([SA, XA_CHARSET, CS_APL])
+    reset = bytes([SA, XA_CHARSET, CS_BASE])
+    assert select == bytes([0x28, 0x43, 0xF1])
+    assert reset == bytes([0x28, 0x43, 0x00])
+    assert select in out and reset in out
+    segment = out[out.index(select) + len(select):out.index(reset)]
+    assert segment == rule
+    assert GE not in segment
+    assert out.index(reset) < out.index(to_ebcdic("Z"))
+    assert select not in out[out.index(reset) + len(reset):]
+    # Mono has no character-set SA.
+    assert bytes([SA, XA_CHARSET]) not in _render(rich, color=False)
+
+
+def test_charset_run_does_not_bleed_into_the_next_field():
+    rule = Text.rich(1, 1, [charset_run(bytes([Line.HORIZONTAL.value] * 3))])
+    nxt = Text(2, 1, "NEXT", color=Color.GREEN)
+    out = Screen().add(rule).add(nxt).render(color=True)
+    select = bytes([SA, XA_CHARSET, CS_APL])
+    reset = bytes([SA, XA_CHARSET, CS_BASE])
+    assert out.rindex(select) < out.rindex(reset)
+    assert select not in out[out.rindex(reset) + len(reset):]
+    assert out.rindex(reset) < out.rindex(to_ebcdic("NEXT"))
 
 
 def test_following_field_keeps_its_own_colour():
