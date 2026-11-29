@@ -1258,13 +1258,15 @@ def _serve_animation(frames, fps):
     return port, thread, errors
 
 
-def _serve_built(build):
+def _serve_built(build, query=False):
     """Negotiate one client and send ``build(model)`` as its only screen.
 
     The record is built from the terminal type the emulator just negotiated, so
     a page flip can choose Erase/Write or Erase/Write Alternate from the real
-    model. The socket stays open until the client quits, same as an animation.
-    Returns ``(port, thread, errors)``.
+    model. ``query`` runs Read Partition Query first and passes the model the
+    reply was folded into, the same order as ``handle_client``. The socket
+    stays open until the client quits, same as an animation. Returns
+    ``(port, thread, errors)``.
     """
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1286,6 +1288,8 @@ def _serve_built(build):
                     contention=model.tn3270e_contention)
                 if model.tn3270e_bind_image:
                     sock.send_bind()
+            if query:
+                model = server.query_terminal(sock, model)
             server.SocketTransport(sock).send(build(model))
             sock.settimeout(15)
             try:
@@ -1562,5 +1566,103 @@ def test_s3270_page_flip_on_model_2_is_erase_write():
     assert "Data stream error" not in trace
     assert "FLIPPED" in out, out[-2000:]
     assert "ROW30" not in out
+    assert "EraseWriteAlternate" not in trace
+    assert "< EraseWrite(reset,restore,resetMDT)" in trace, trace[-2000:]
+
+
+def _fit_scene(model):
+    """A WIDTH/DEPTH FIT panel on the model's addressable canvas.
+
+    Row 30 exists on model 4 (43x80) and not on model 2. Column 100 exists on
+    model 5 (27x132). Row 55 exists only on a usable area this server refuses
+    (#348), so a correct render never includes it.
+    """
+    from dtl import load_dtl
+    from effects import addressable_canvas
+    from screen import Text
+
+    rows, cols = addressable_canvas(model)
+    screen = load_dtl('<panel width="FIT" depth="FIT">Canvas</panel>',
+                      fit_rows=rows, fit_cols=cols)
+    screen.add(Text(1, 1, "FITTED"))
+    if rows > 30:
+        screen.add(Text(30, 1, "ROW30"))
+    if cols > 100:
+        screen.add(Text(5, 100, "COL100"))
+    if rows > 55:
+        screen.add(Text(55, 1, "ROW55"))
+    return screen.render()
+
+
+def _drive_fit(model, extra=None):
+    """Query the emulator, then send the FIT panel built from that reply."""
+    port, thread, errors = _serve_built(_fit_scene, query=True)
+    out, trace = _drive_traced(port, [
+        "Wait(5,Output)",
+        "Ascii()",
+        "Quit()",
+    ], model=model, extra=extra)
+    thread.join(5)
+    return out, trace, errors
+
+
+def test_s3270_fit_panel_on_model_4_uses_the_43_row_canvas():
+    """A model-4 FIT panel is Erase/Write Alternate and shows row 30.
+
+    The server queries the terminal first, then sizes WIDTH/DEPTH FIT from
+    the usable area. Skipped when no s3270/ws3270 is installed.
+    """
+    _require_emulator()
+    out, trace, errors = _drive_fit("4")
+    assert not errors, errors
+    assert "Data stream error" not in trace
+    assert "FITTED" in out and "ROW30" in out, out[-2000:]
+    assert "ROW55" not in out
+    assert "< EraseWriteAlternate(reset,restore,resetMDT)" in trace, trace[-2000:]
+
+
+def test_s3270_fit_panel_on_model_5_uses_the_132_column_canvas():
+    """A model-5 FIT panel is Erase/Write Alternate and shows column 100.
+
+    Skipped when no s3270/ws3270 is installed.
+    """
+    _require_emulator()
+    out, trace, errors = _drive_fit("5")
+    assert not errors, errors
+    assert "Data stream error" not in trace
+    assert "FITTED" in out and "COL100" in out, out[-2000:]
+    assert "< EraseWriteAlternate(reset,restore,resetMDT)" in trace, trace[-2000:]
+
+
+def test_s3270_fit_panel_on_model_2_is_erase_write():
+    """Model 2's canvas is the 24x80 default, so FIT is a normal Erase/Write.
+
+    Skipped when no s3270/ws3270 is installed.
+    """
+    _require_emulator()
+    out, trace, errors = _drive_fit("2")
+    assert not errors, errors
+    assert "Data stream error" not in trace
+    assert "FITTED" in out, out[-2000:]
+    assert "ROW30" not in out and "COL100" not in out
+    assert "EraseWriteAlternate" not in trace
+    assert "< EraseWrite(reset,restore,resetMDT)" in trace, trace[-2000:]
+
+
+def test_s3270_oversize_fit_panel_keeps_the_type_string_canvas():
+    """An -oversize usable area past the cap does not crash the render.
+
+    s3270 advertises 132x60 only in the Query Reply; the type string stays the
+    24x80 default. The server logs that rejection and keeps the type-string
+    geometry, so the FIT panel is a normal Erase/Write: FITTED is on screen
+    and the rows that exist only past 24 are not. Skipped when no emulator
+    is installed.
+    """
+    _require_emulator()
+    out, trace, errors = _drive_fit("4", extra=["-oversize", "132x60"])
+    assert not errors, errors
+    assert "Data stream error" not in trace
+    assert "FITTED" in out, out[-2000:]
+    assert "ROW30" not in out and "ROW55" not in out
     assert "EraseWriteAlternate" not in trace
     assert "< EraseWrite(reset,restore,resetMDT)" in trace, trace[-2000:]

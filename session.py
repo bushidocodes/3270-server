@@ -40,7 +40,7 @@ from ds3270 import (
 )
 from screen import Color, Field, Highlight, Screen, Text, with_keyboard_restore
 from dtl import load_panel, load_message_member
-from effects import demo_frames
+from effects import addressable_canvas, demo_frames
 
 
 # Credentials — keys are uppercase userids
@@ -962,8 +962,14 @@ def _show_effects(transport, ctx: SessionContext = None):
     restores the keyboard on the last frame, so PF3 can return to the menu.
     Any other key locks the keyboard the way an AID always does, and a
     one-line patch unlocks it again with the finished demo left up.
+
+    The panel says WIDTH/DEPTH FIT, so it is laid out on the terminal's
+    addressable canvas: a model 4/5 alternate size, or the Query usable area
+    when that reply fits in 12-bit addressing. Model 2 stays 24x80.
     """
-    screen = load_panel("effects")
+    model = ctx.model if ctx is not None else None
+    rows, cols = addressable_canvas(model)
+    screen = load_panel("effects", fit_rows=rows, fit_cols=cols)
     color = bool(ctx is not None and ctx.color)
     frames = [screen.render(color=color, session=ctx)]
     frames.extend(demo_frames(screen, color=color, session=ctx))

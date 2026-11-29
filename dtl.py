@@ -143,7 +143,7 @@ import re
 from html.parser import HTMLParser
 
 from screen import (Screen, Text, Field, DisplayIntensity, Color, Highlight,
-                    Outline, GraphicText, Line)
+                    Outline, GraphicText, Line, place_on_canvas)
 
 # An ISPF dialog-variable reference in panel source: ``&&`` (escaped literal
 # ampersand) or ``&NAME`` with an optional terminating ``.``. A name is 1–8
@@ -568,6 +568,10 @@ class _DTLParser(HTMLParser):
         # alternate screen (e.g. a member list showing more rows on a model 3/4).
         self._override_rows = None
         self._override_cols = None
+        # Canvas for WIDTH/DEPTH FIT (load_dtl fit_rows/fit_cols). None leaves
+        # FIT at the 24x80 default, which is what a bundled panel load does.
+        self._fit_rows = None
+        self._fit_cols = None
         # Paged-window position of ``_rows`` within the full table (see load_dtl):
         # the offset of the first supplied row and the full row count, driving the
         # ROW x TO y OF z status and the BOTTOM OF DATA marker. Defaults describe an
@@ -1028,6 +1032,11 @@ class _DTLParser(HTMLParser):
             self.screen.ccsid = a.get("ccsid")
         if a.get("expand"):
             self.screen.expand = a.get("expand")
+        # FIT is recorded even when no canvas was supplied, so a later
+        # place_on_canvas can still see that the panel asked. The numeric
+        # path below leaves FIT at the default (ISPDTLC's fallback).
+        self.screen.fit_width = str(a.get("width", "")).strip().upper() == "FIT"
+        self.screen.fit_depth = str(a.get("depth", "")).strip().upper() == "FIT"
         if self._override_cols is not None:
             self.screen.width = self._override_cols
         elif "width" in a:
@@ -1040,6 +1049,16 @@ class _DTLParser(HTMLParser):
             d = self._panel_dim(a["depth"], self._DEPTH_MIN, self._DEPTH_MAX)
             if d is not None:
                 self.screen.depth = d
+        # A supplied canvas sizes FIT (and clamps an explicit size) onto the
+        # terminal's addressable space, before the body is flowed. Overrides
+        # stay authoritative — the member list and the help pager pass those.
+        if (self._override_rows is None and self._override_cols is None
+                and (self._fit_rows is not None or self._fit_cols is not None)):
+            place_on_canvas(
+                self.screen,
+                self.screen.depth if self._fit_rows is None else self._fit_rows,
+                self.screen.width if self._fit_cols is None else self._fit_cols,
+            )
         # TMARGIN/BMARGIN reserve rows at the top/bottom of the panel: the whole
         # panel (title + body) starts TMARGIN rows down, and content is kept out
         # of the last BMARGIN rows. Both default to 0, so an unmarked panel is
@@ -2385,7 +2404,9 @@ class _DTLParser(HTMLParser):
         """A validated <panel> WIDTH/DEPTH: the integer if it is in ``[lo, hi]``,
         else ``None`` (keep the default). FIT, ``%varname`` and any out-of-range
         or non-numeric value fall back to the default, as ISPDTLC does (it warns
-        and uses the default rather than the out-of-range value)."""
+        and uses the default rather than the out-of-range value). FIT is also
+        recorded on the screen; a canvas passed to :func:`load_dtl` then sizes
+        that axis to the terminal (#409)."""
         v = str(value).strip().upper()
         if v == "FIT" or v.startswith("%"):
             return None
@@ -5098,7 +5119,8 @@ class _DTLParser(HTMLParser):
 
 
 def load_dtl(source: str, rows=None, screen_rows=None, screen_cols=None,
-             row_offset=0, row_total=None, **subs) -> Screen:
+             row_offset=0, row_total=None, fit_rows=None, fit_cols=None,
+             **subs) -> Screen:
     """Parse DTL markup into a :class:`screen.Screen`.
 
     ``subs`` provides values for ``&NAME`` dialog-variable references in the
@@ -5107,6 +5129,12 @@ def load_dtl(source: str, rows=None, screen_rows=None, screen_cols=None,
     per model row (when omitted, a single empty model row is laid out).
     ``screen_rows``/``screen_cols`` override the panel's presentation size (so a
     list panel can lay out more rows on a larger alternate screen).
+
+    ``fit_rows``/``fit_cols`` are the terminal's addressable canvas. A panel
+    (or help) that says WIDTH=FIT or DEPTH=FIT is laid out at that size, and
+    an explicit WIDTH/DEPTH is clamped to it. The screen uses Erase/Write
+    Alternate when the result is larger than 24x80. Omit them and FIT keeps
+    the 24x80 default, so bundled panels stay on the default space.
 
     ``row_offset``/``row_total`` describe the paged window when ``rows`` is a
     *slice* of a larger table (see the server's table pagers, #281):
@@ -5123,6 +5151,8 @@ def load_dtl(source: str, rows=None, screen_rows=None, screen_cols=None,
     parser._subs = {k.upper(): v for k, v in (subs or {}).items()}
     parser._override_rows = screen_rows
     parser._override_cols = screen_cols
+    parser._fit_rows = fit_rows
+    parser._fit_cols = fit_cols
     parser._row_offset = row_offset
     parser._row_total = row_total
     parser.feed(source)
@@ -5132,7 +5162,7 @@ def load_dtl(source: str, rows=None, screen_rows=None, screen_cols=None,
 
 def load_panel(name: str, directory: str = None, rows=None,
                screen_rows=None, screen_cols=None, row_offset=0,
-               row_total=None, **subs) -> Screen:
+               row_total=None, fit_rows=None, fit_cols=None, **subs) -> Screen:
     """Load and parse ``<directory>/<name>.dtl``.
 
     ``directory`` defaults to the ``panels`` folder next to this module, so the
@@ -5140,6 +5170,8 @@ def load_panel(name: str, directory: str = None, rows=None,
     ``rows`` populates a ``<lstfld>`` list/table (see :func:`load_dtl`);
     ``screen_rows``/``screen_cols`` override the presentation size;
     ``row_offset``/``row_total`` describe the paged window (see :func:`load_dtl`).
+    ``fit_rows``/``fit_cols`` size a WIDTH/DEPTH FIT panel to the terminal
+    canvas (see :func:`load_dtl`).
     """
     import os
     if directory is None:
@@ -5148,7 +5180,8 @@ def load_panel(name: str, directory: str = None, rows=None,
     with open(path, "r", encoding="utf-8") as fh:
         return load_dtl(fh.read(), rows=rows, screen_rows=screen_rows,
                         screen_cols=screen_cols, row_offset=row_offset,
-                        row_total=row_total, **subs)
+                        row_total=row_total, fit_rows=fit_rows, fit_cols=fit_cols,
+                        **subs)
 
 
 class MessageCatalog:

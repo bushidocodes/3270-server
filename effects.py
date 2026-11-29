@@ -14,8 +14,13 @@ The primitives return screen items. They do not add DTL tags.
 fills, compacted to RA) and then the destination screen, for
 :func:`session.play_frames`. ``page_flip`` is an instant cut: Erase/Write
 Alternate on a model 3/4/5 alternate size, or a normal Erase/Write on model 2.
-Bundled panels stay on the 24x80 default space.
+:func:`addressable_canvas` is that size for a panel whose WIDTH/DEPTH is FIT:
+the Query usable area when it fits in 12-bit addressing, otherwise the
+type-string geometry (#348). Bundled panels stay on the 24x80 default space.
 """
+import logging
+
+from ds3270 import MAX_ADDRESSABLE_CELLS
 from screen import (
     Color,
     DisplayIntensity,
@@ -23,6 +28,18 @@ from screen import (
     Line,
     Text,
 )
+
+logger = logging.getLogger(__name__)
+
+# Type-string alternate sizes (server._MODEL_DIMENSIONS). Used when a reported
+# usable area is past the 12-bit cap, so the session keeps a geometry it can
+# address instead of the rejected report.
+_TYPE_GEOMETRY = {
+    2: (24, 80),
+    3: (32, 80),
+    4: (43, 80),
+    5: (27, 132),
+}
 
 
 def box(row, col, width, height, **kw):
@@ -321,18 +338,44 @@ def dissolve(screen, dest, *, passes=2, fill=" ",
                        bgcolor=bgcolor)
 
 
+def addressable_canvas(model):
+    """``(rows, cols)`` this terminal can actually address (#409).
+
+    ``alt_rows`` / ``alt_cols`` are the type-string alternate size, or the
+    Query usable area once ``query_terminal`` has folded a reply in. That fold
+    already refuses a product past :data:`MAX_ADDRESSABLE_CELLS` (#348). A
+    model that still carries a larger report is refused here too: the
+    type-string geometry is kept and a warning is logged, so a render cannot
+    raise or encode a raw ``0xFF`` address. ``None`` is the 24x80 default.
+    """
+    if model is None:
+        return 24, 80
+    rows, cols = model.alt_rows, model.alt_cols
+    if rows >= 1 and cols >= 1 and rows * cols <= MAX_ADDRESSABLE_CELLS:
+        return rows, cols
+    known = _TYPE_GEOMETRY.get(getattr(model, "model", 2), (24, 80))
+    if rows >= 1 and cols >= 1 and rows * cols > MAX_ADDRESSABLE_CELLS:
+        logger.warning(
+            "usable area %sx%s exceeds 12-bit addressing (%s > %s cells) "
+            "— keeping %sx%s",
+            cols, rows, rows * cols, MAX_ADDRESSABLE_CELLS, known[1], known[0],
+        )
+    return known
+
+
 def _flip_geometry(model):
     """``(rows, cols, alternate)`` for an instant cut.
 
-    Models 3/4/5 report a larger alternate size (the same numbers as
-    ``server._MODEL_DIMENSIONS``). Model 2's alternate equals the 24x80
-    default, so the cut stays a normal Erase/Write. ``None`` is model 2.
+    The size is :func:`addressable_canvas`: models 3/4/5 (and a Query usable
+    area inside the 12-bit cap) select Erase/Write Alternate. Model 2's
+    alternate equals the 24x80 default, so the cut stays a normal Erase/Write.
+    ``None`` is model 2. An oversize report keeps the type-string geometry.
     """
     if model is None:
         return 24, 80, False
-    if (model.alt_rows > model.default_rows
-            or model.alt_cols > model.default_cols):
-        return model.alt_rows, model.alt_cols, True
+    rows, cols = addressable_canvas(model)
+    if rows > model.default_rows or cols > model.default_cols:
+        return rows, cols, True
     return model.default_rows, model.default_cols, False
 
 
@@ -341,9 +384,10 @@ def page_flip(screen, model=None, *, color=False, session=None, bgcolor=None):
 
     A larger alternate size selects Erase/Write Alternate and sizes buffer
     addresses by that geometry (``screen.width`` / ``screen.depth`` /
-    ``screen.alternate`` are updated to match). Model 2 degrades to Erase/Write
-    on the 24x80 default space. The WCC restores the keyboard: this is one
-    screen, not an intermediate frame.
+    ``screen.alternate`` are updated to match). That size is the Query usable
+    area when it fits in 12-bit addressing, otherwise the type-string geometry.
+    Model 2 degrades to Erase/Write on the 24x80 default space. The WCC
+    restores the keyboard: this is one screen, not an intermediate frame.
     """
     rows, cols, alternate = _flip_geometry(model)
     screen.width, screen.depth, screen.alternate = cols, rows, alternate
