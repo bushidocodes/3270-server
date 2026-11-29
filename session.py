@@ -40,6 +40,7 @@ from ds3270 import (
 )
 from screen import Color, Field, Highlight, Screen, Text, with_keyboard_restore
 from dtl import load_panel, load_message_member
+from effects import demo_frames
 
 
 # Credentials — keys are uppercase userids
@@ -316,6 +317,7 @@ def _library_members():
         "utility": "Utility Selection Panel",
         "command": "TSO Command Shell",
         "dlgtest": "Dialog Test - Variables",
+        "effects": "Effects demo",
         "tabtest": "Dialog Test - Table Input",
         "memlist": "Library - Member List",
         "tsohelp": "Logon help",
@@ -951,6 +953,32 @@ def _messages():
     return _message_catalog
 
 
+def _show_effects(transport, ctx: SessionContext = None):
+    """Play the effects demo and wait for PF3.
+
+    EFFECTS typed on the ISPF option line is a session command, not a choice
+    on the bundled menu. The panel is the first frame; the box, the filling
+    bar, the marquee, and the sprite follow as partial Writes. The scheduler
+    restores the keyboard on the last frame, so PF3 can return to the menu.
+    Any other key locks the keyboard the way an AID always does, and a
+    one-line patch unlocks it again with the finished demo left up.
+    """
+    screen = load_panel("effects")
+    color = bool(ctx is not None and ctx.color)
+    frames = [screen.render(color=color, session=ctx)]
+    frames.extend(demo_frames(screen, color=color, session=ctx))
+    play_frames(transport, frames, fps=10)
+    while True:
+        result = transport.read_input()
+        if result is None:
+            return
+        aid, _fields, _cursor = result
+        if screen.command_for(aid_to_string(aid)) in _LEAVE_COMMANDS:
+            return
+        transport.send(screen.render_partial(
+            [Text(16, 5, "DONE", DisplayIntensity.HIGH)], session=ctx))
+
+
 def run(transport, model=None, ctx: SessionContext = None):
     """Run the TSO/ISPF application for one connection: the logon loop, then the
     ISPF Primary Option Menu loop — lifted verbatim from server.handle_client
@@ -1070,6 +1098,12 @@ def run(transport, model=None, ctx: SessionContext = None):
                 if help_panel:
                     _show_help(transport, help_panel, ctx=ctx)
                     continue
+            if option == "EFFECTS":
+                # A session command, not a bundled-menu choice. The demo plays
+                # and this loop repaints the menu when it returns.
+                _show_effects(transport, ctx=ctx)
+                short_msg = None
+                continue
 
             # A typed value is a menu selection, a command from the panel's
             # <cmdtbl>, or invalid. (The "X" exit choice is handled above.)

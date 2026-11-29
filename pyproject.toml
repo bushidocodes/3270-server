@@ -37,6 +37,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 py-modules = [
-  "server", "session", "screen", "ds3270", "dtl", "goca",
+  "server", "session", "screen", "ds3270", "dtl", "effects", "goca",
   "structured_fields", "golden_corpus",
 ]

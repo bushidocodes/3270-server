@@ -231,6 +231,7 @@ session.py      — the session loop: send_tso_logon, send_ispf_menu, and panel 
 structured_fields.py — outbound Write-Structured-Field builders (Query, Set Reply Mode, Erase/Reset,
                   partitions, Load PS), each a one-liner over the wsf() framing primitive (#353)
 screen.py       — Screen/Field model: renders to a 3270 data stream, parses responses
+effects.py      — box, bar, marquee, and sprite primitives, and the effects demo frames
 dtl.py          — Dialog Tag Language parser: load_panel() → Screen, load_message_member() → MessageCatalog
 panels/         — the screens authored declaratively (ISPF ISPPLIB)
   logon.dtl       z/OS TSO/E LOGON panel
@@ -244,6 +245,7 @@ panels/         — the screens authored declaratively (ISPF ISPPLIB)
   memlist.dtl     Library member list (option 3.1; a <lstfld> table)
   command.dtl     TSO Command Shell (option 6)
   dlgtest.dtl     Dialog Test variable display (option 7; a <lstfld> table)
+  effects.dtl     Effects demo (type EFFECTS on the option line; PF3 returns)
   editentry.dtl   Edit entry panel (option 2)
   foreground.dtl  Foreground language-processing sub-menu (option 4)
   batch.dtl       Batch language-processing sub-menu (option 5)
