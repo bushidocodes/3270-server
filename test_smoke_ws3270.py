@@ -665,6 +665,39 @@ def _serve_one_screen(record_bytes):
     return port
 
 
+def test_ws3270_accepts_iac_escaped_data_ff():
+    """A field byte of 0xFF is sent as IAC IAC and a real emulator recovers it.
+
+    U+009F encodes to EBCDIC 0xFF. Left raw, s3270 treats that byte as Telnet
+    IAC, eats the next order, and pulls the following field up onto the same
+    row. Doubled, the 0xFF stays data and the next field keeps its own row
+    (#402).
+    """
+    _require_emulator()
+    from screen import Screen, Text
+
+    scr = (Screen()
+           .add(Text(1, 1, "BEFORE"))
+           .add(Text(2, 1, "\x9f"))
+           .add(Text(3, 1, "AFTER")))
+    port = _serve_one_screen(scr.render())
+    out, trace = _drive_traced(port, [
+        "Wait(3,Output)",
+        "Ascii()",
+        "Wait(1,Seconds)",
+        "Quit()",
+    ], basic=True)
+
+    rows = [ln.split(":", 1)[1].strip()
+            for ln in out.splitlines() if ln.startswith("data:")]
+    # Recovered as data, on its own row. A raw 0xFF is a Telnet command: s3270
+    # eats the following SBA and paints AFTER on the 0xFF field's row instead.
+    assert "BEFORE" in rows and "AFTER" in rows, rows[:6]
+    assert rows.index("AFTER") == rows.index("BEFORE") + 2, rows[:6]
+    # SF + protected attribute 0x60, then the data byte doubled (not one 0xFF).
+    assert "1d60ffff" in trace.lower(), trace[-2000:]
+
+
 def test_ws3270_renders_character_level_set_attribute():
     """A field with mixed colour (an emphasised keyword in a line of text, via SA
     orders) renders on a real emulator: it processes our Set Attribute orders and

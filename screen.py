@@ -30,6 +30,7 @@ from ds3270 import (
     SessionContext,
     encode_pack_addr,
     field_attribute,
+    iac_escape,
     write_control_character,
     to_ebcdic,
 )
@@ -404,6 +405,18 @@ def _check_failure(check: dict, value: str):
 def _emit_sba(buf: bytearray, row: int, col: int, cols: int = 80) -> None:
     buf.append(SBA)
     buf.extend(encode_pack_addr(row, col, cols))
+
+
+def _frame_record(buf: bytearray) -> bytes:
+    """IAC-escape a 3270 body and terminate it with a single IAC EOR (#402).
+
+    A 0xFF in the body is Telnet IAC. Left raw, the client treats it as a
+    command and drops or mis-frames the record. The terminator itself stays one
+    IAC EOR — escaping it would turn the end of the record into a data byte.
+    WSF and TN3270E headers escape on their own send paths and must not be
+    passed through here again.
+    """
+    return iac_escape(bytes(buf)) + bytes([IAC, EOR])
 
 
 def _wrap_buffer_pos(row: int, col: int, cols: int, rows: int) -> Tuple[int, int]:
@@ -1097,8 +1110,7 @@ class Screen:
         if self.cursor_at is not None:
             _emit_sba(buf, self.cursor_at[0], self.cursor_at[1], self.width)
             buf.append(IC)
-        buf.extend([IAC, EOR])
-        return bytes(buf)
+        return _frame_record(buf)
 
     def render_partial(self, items, color: bool = None,
                        cursor_at: Optional[Tuple[int, int]] = None,
@@ -1130,8 +1142,7 @@ class Screen:
         if cursor_at is not None:
             _emit_sba(buf, cursor_at[0], cursor_at[1], self.width)
             buf.append(IC)
-        buf.extend([IAC, EOR])
-        return bytes(buf)
+        return _frame_record(buf)
 
     def render_erase_input(self, cursor_at: Optional[Tuple[int, int]] = None) -> bytes:
         """Render a plain **Write** that erases every *unprotected* (input) field
@@ -1158,8 +1169,7 @@ class Screen:
         if cursor_at is not None:
             _emit_sba(buf, cursor_at[0], cursor_at[1], self.width)
             buf.append(IC)
-        buf.extend([IAC, EOR])
-        return bytes(buf)
+        return _frame_record(buf)
 
     # ── reading the response back ────────────────────────────────────────────
 

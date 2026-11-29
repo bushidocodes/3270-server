@@ -37,6 +37,7 @@ from ds3270 import (  # noqa: F401  (re-exported)
     encode_pack_addr,
     field_attribute,
     from_ebcdic,
+    iac_escape,
     parse_3270_reply,
     to_ebcdic,
     write_control_character,
@@ -279,8 +280,9 @@ class TN3270EStream:
         # RFC 2355 §3.5: the header does not change the IAC rules — any 0xFF in
         # it must be doubled. The SEQ-NUMBER bytes deterministically pass through
         # 0xFF (seq 0x00FF, and 0xFFEF is literally IAC EOR mid-header). ``data``
-        # is already escaped and IAC-EOR-terminated by the caller, so only the
-        # header needs escaping here.
+        # is already escaped and IAC-EOR-terminated by the caller (screen renders
+        # escape the body; WSF callers escape before they frame), so only the
+        # header is escaped here — escaping ``data`` again would double it.
         self._sock.sendall(_iac_escape(header) + data)
 
     def send_bind(self, image=_BIND_IMAGE):
@@ -583,8 +585,12 @@ CS_DBCS_SET = 0x20         # per-descriptor FLAGS bit: this set is double-byte
 def _iac_escape(data: bytes) -> bytes:
     """Double every IAC (0xFF) so the Telnet layer carries it as data rather
     than a command. The Read Partition query's partition byte is 0xFF, so an
-    unescaped query is mis-framed by the terminal (it was, silently, until now)."""
-    return data.replace(b"\xff", b"\xff\xff")
+    unescaped query is mis-framed by the terminal (it was, silently, until now).
+
+    Same function as :func:`ds3270.iac_escape`. Screen renders escape their own
+    body before IAC EOR; this remains the one escape for WSF and TN3270E
+    headers, which must not be escaped a second time."""
+    return iac_escape(data)
 
 
 # Set Reply Mode (#112) is requested by default (below) for terminals that

@@ -103,8 +103,8 @@ def test_pack_addr_raises_on_overflow():
 
 
 def test_pack_addr_raises_in_iac_range():
-    """#348: addresses 4032-4095 would encode a high byte of 0xFF — a raw Telnet
-    IAC the unescaped outbound screen would mis-frame — so they must raise too.
+    """#348: addresses 4032-4095 encode a high byte of 0xFF, so they stay out of
+    range. IAC-escaping outbound records (#402) does not widen the cap.
     4031 (the last representable address) still encodes, IAC-free."""
     assert encode_pack_addr(50, 31) == bytes([0xFE, 0x7F])   # addr 4031: fine
     for addr in (4032, 4095):                                # high chunk 0x3F
@@ -113,8 +113,8 @@ def test_pack_addr_raises_in_iac_range():
 
 
 def test_pack_addr_never_emits_iac():
-    """#348: no representable address may put a 0xFF byte on the wire — the
-    render path does not IAC-escape screen bytes."""
+    """#348: no representable address emits 0xFF. #402 escapes a data 0xFF in
+    the record, but it does not widen this address cap."""
     from server import MAX_ADDRESSABLE_CELLS
     assert MAX_ADDRESSABLE_CELLS == 0x0FC0
     for addr in range(MAX_ADDRESSABLE_CELLS):

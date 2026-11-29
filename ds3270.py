@@ -100,18 +100,18 @@ def from_ebcdic(b: bytes, code_page: str = None, errors: str = "strict") -> str:
 # The largest presentation space the 12-bit coded-address pipeline can serve
 # (#348). A 12-bit address tops out at 4095, but encode_pack_addr sets the top
 # two bits of the high byte (0b11), so addresses 4032-4095 (high chunk 0x3F)
-# would encode to a high byte of 0xFF — a raw Telnet IAC that outbound screens
-# do not escape, mis-framing the record at the terminal. Capping at 0x0FC0
-# keeps 0xFF out of every coded address; every model 2-5 geometry (up to
-# 43x80 = 3440 and 27x132 = 3564 cells) fits well inside it.
+# encode to a high byte of 0xFF. Outbound records are IAC-escaped (#402), so
+# that byte would no longer break framing, but the cap stays: every model 2-5
+# geometry (up to 43x80 = 3440 and 27x132 = 3564 cells) fits inside 0x0FC0.
 MAX_ADDRESSABLE_CELLS = 0x0FC0   # 4032 cells
 
 
 def encode_pack_addr(row: int, col: int, cols=80) -> bytes:
     """Encodes a 12-bit 3270 presentation space address from row/col.
 
-    Addresses ``>= MAX_ADDRESSABLE_CELLS`` (0x0FC0) raise: they would need a
-    high byte of 0xFF, a raw Telnet IAC on the wire (see #348)."""
+    Addresses ``>= MAX_ADDRESSABLE_CELLS`` (0x0FC0) raise. That range's high
+    byte is 0xFF (#348); the cap stays even though records are IAC-escaped
+    (#402)."""
     addr = row * cols + col
     if addr < 0 or addr >= MAX_ADDRESSABLE_CELLS:
         raise ValueError("Address out of range")
@@ -206,6 +206,17 @@ EOR = 0xEF
 SBA = 0x11
 SF = 0x1D
 IC = 0x13
+
+
+def iac_escape(data: bytes) -> bytes:
+    """Double every IAC (0xFF) so Telnet carries it as data, not a command.
+
+    Apply this to a 3270 record *body* and then append a single IAC EOR.
+    Escaping a buffer that already ends in IAC EOR doubles the terminator, and
+    escaping twice turns one data 0xFF into two. Callers that have already
+    escaped (WSF bodies, TN3270E headers) must not be passed through again.
+    """
+    return data.replace(b"\xff", b"\xff\xff")
 # Set Attribute: one character-attribute type/value pair. Shared by the outbound
 # render (screen) and the inbound reply parser below, so the order byte is
 # defined once (#375).
