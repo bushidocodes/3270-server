@@ -350,6 +350,83 @@ def _bool_attr(attrs, key, default=False):
     return _truthy(value) or str(value).strip().lower() == key
 
 
+def _wrap(text, width):
+    """Greedy word-wrap ``text`` into lines no wider than ``width``.
+
+    Shared by the panel flow and :meth:`MessageCatalog.lines`. A word longer
+    than ``width`` stays whole on its own line. No words yields one empty line.
+    """
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= width:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _fmt_offset(inner, fmt, mode):
+    """Column offset of an ``inner``-wide item inside a ``fmt``-wide field.
+
+    START (and any other mode) is 0, CENTER is ``floor(slack/2)``, END is the
+    full slack. Slack is clamped at 0, so an item wider than the field is not
+    shifted backwards.
+    """
+    slack = max(0, fmt - inner)
+    if mode == "center":
+        return slack // 2
+    if mode == "end":
+        return slack
+    return 0
+
+
+def _emit_div(screen, row, col, span, typ, text="", fmt="start", *,
+              graphic_solid=False, intensity=DisplayIntensity.NORMAL,
+              role="rule", runs=None):
+    """Draw one divider. Returns the number of rows it consumes (0 or 1).
+
+    ``typ`` is none | blank | solid | dash | text. Any other value is a dash
+    rule, matching the old per-site fall-through. NONE draws nothing and
+    consumes no row; BLANK consumes a row and draws nothing. TEXT lays
+    ``text`` out within ``span``, positioned by ``fmt`` (start/center/end) via
+    :func:`_fmt_offset`. Whitespace is collapsed, and an empty caption consumes
+    the row but draws no field — a zero-length field used to be emitted by the
+    ``<ga>`` and list-divider copies, and FORMAT=END parked it past the span.
+
+    SOLID is a graphic rule only when ``graphic_solid`` is set. That is the
+    ``<divider type=solid>`` GE line (#125). Every other divider on this text
+    terminal is the NOGRAPHIC fallback, where SOLID and DASH are the same
+    hyphen rule. ``runs``, when given, are the already-collapsed ``<hp>``
+    pieces of a TEXT divider; the plain ``text`` still decides the offset.
+    """
+    kind = str(typ or "none").strip().lower()
+    if kind in ("none", ""):
+        return 0
+    if kind == "blank":
+        return 1
+    span = max(1, span)
+    if kind == "text":
+        shown = " ".join(str(text).split())[:span]
+        if not shown:
+            return 1
+        at = col + _fmt_offset(len(shown), span, str(fmt or "start").strip().lower())
+        if runs:
+            screen.add(Text.rich(row, at, runs, intensity=intensity, role=role))
+        else:
+            screen.add(Text(row, at, shown, intensity, role=role))
+        return 1
+    if kind == "solid" and graphic_solid:
+        screen.add(GraphicText.rule(row, col, span, intensity=intensity, role=role))
+        return 1
+    screen.add(Text(row, col, "-" * span, intensity, role=role))
+    return 1
+
+
 def _intensity(attrs, key="intens", default=DisplayIntensity.NORMAL):
     # The standard DTL attribute is INTENS (valid on field/selection elements);
     # the non-standard ``intensity`` is no longer read (emphasis is <hp>).
@@ -2433,28 +2510,18 @@ class _DTLParser(HTMLParser):
         div = str(a.get("div", "none")).strip().lower()
         row = ctx["row"]
         if div not in ("none", ""):
-            self._ga_divider(row, col, width, div, a)  # divider before
-            row += 1
+            row += self._ga_divider(row, col, width, div, a)  # divider before
         row += depth                                   # reserve the graphic region
         if div not in ("none", ""):
-            self._ga_divider(row, col, width, div, a)  # divider after
-            row += 1
+            row += self._ga_divider(row, col, width, div, a)  # divider after
         ctx["row"] = row
         ctx["had_content"] = True
 
     def _ga_divider(self, row, col, width, div, a):
-        """One <ga> DIV line: BLANK → nothing; SOLID/DASH → a dashed rule; TEXT →
-        the divider-text positioned by FORMAT within the width."""
-        if div == "blank":
-            return
-        if div == "text":
-            text = " ".join(str(a.get("text", "")).split())[:width]
-            fmt = str(a.get("format", "start")).strip().lower()
-            off = (width - len(text)) if fmt == "end" \
-                else (width - len(text)) // 2 if fmt == "center" else 0
-            self.screen.add(Text(row, col + max(0, off), text, role="rule"))
-        else:                                          # solid / dash → dashed rule
-            self.screen.add(Text(row, col, "-" * width, role="rule"))
+        """One <ga> DIV line. Returns the rows it consumes (see :func:`_emit_div`)."""
+        text = a.get("text", "") if div == "text" else ""
+        fmt = str(a.get("format", "start")).strip().lower()
+        return _emit_div(self.screen, row, col, width, div, text, fmt)
 
     def _retract_title_if_collision(self):
         """Drop an auto title (and its action-bar separator rule) that collides
@@ -2493,28 +2560,13 @@ class _DTLParser(HTMLParser):
             self.screen.add(Text(row, col, "-" * width))
             row += 1
         if box["caption"]:                              # caption line(s) beneath
-            lines = self._wrap(box["caption"], width)
+            lines = _wrap(box["caption"], width)
             for i, ln in enumerate(lines):
                 self.screen.add(Text(row + i, col, ln, DisplayIntensity.NORMAL))
             row += len(lines)
         parent = box.get("parent")
         if parent is not None and not box.get("explicit"):
             parent["row"] = row                         # parent resumes below the figure
-
-    def _wrap(self, text, width):
-        """Greedy word-wrap ``text`` into lines no wider than ``width``."""
-        words, lines, cur = text.split(), [], ""
-        for w in words:
-            if not cur:
-                cur = w
-            elif len(cur) + 1 + len(w) <= width:
-                cur += " " + w
-            else:
-                lines.append(cur)
-                cur = w
-        if cur:
-            lines.append(cur)
-        return lines or [""]
 
     @staticmethod
     def _roman(n):
@@ -2541,7 +2593,7 @@ class _DTLParser(HTMLParser):
         (bullet/number) on the first line. ``offset`` indents the second and all
         following lines that many extra columns (the DTL ``<p OFFSET=n>`` hanging
         indent). Advances the flow cursor."""
-        lines = self._wrap(text, max(1, self.screen.width - (col + offset + 1)))
+        lines = _wrap(text, max(1, self.screen.width - (col + offset + 1)))
         if marker is not None:
             self.screen.add(Text(row, marker_col, marker, DisplayIntensity.NORMAL,
                                  role=role))
@@ -2914,21 +2966,11 @@ class _DTLParser(HTMLParser):
         at the current flow row, then advance the box cursor past it. SOLID/DASH →
         a dashed rule spanning the box; BLANK → an empty spacer; TEXT → the divider
         text (FORMAT positions it within the span). #125."""
-        div = ctx["div"]
         row, col = ctx["row"], ctx["col"]
         span = ctx.get("width") or max(1, self.screen.width - col - 1)
-        if div == "text":
-            t = (ctx.get("divtext") or "")[:span]
-            fmt = ctx.get("divformat", "start")
-            off = (max(0, (span - len(t)) // 2) if fmt == "center"
-                   else max(0, span - len(t)) if fmt == "end" else 0)
-            if t:
-                self.screen.add(Text(row, col + off, t, DisplayIntensity.NORMAL,
-                                     role="rule"))
-        elif div != "blank":                          # solid / dash → a dashed rule
-            self.screen.add(Text(row, col, "-" * span, DisplayIntensity.NORMAL,
-                                 role="rule"))
-        ctx["row"] = row + 1
+        ctx["row"] = row + _emit_div(
+            self.screen, row, col, span, ctx["div"],
+            ctx.get("divtext") or "", ctx.get("divformat", "start"))
         ctx["maxbottom"] = max(ctx.get("maxbottom", row), ctx["row"])
 
     def _emit_listdiv(self, a, content):
@@ -2955,18 +2997,8 @@ class _DTLParser(HTMLParser):
             gutter = 1 if _bool_attr(a, "gap") else 0
         if gutter > 0:
             start, span = col + gutter, max(1, span - 2 * gutter)
-        if typ == "text":
-            text = " ".join(content.split())[:span]
-            fmt = str(a.get("format", "start")).strip().lower()
-            if fmt == "end":
-                off = span - len(text)
-            elif fmt == "center":
-                off = (span - len(text)) // 2
-            else:
-                off = 0
-            self.screen.add(Text(row, start + off, text, role="rule"))
-        else:                                            # solid / dash → dashed rule
-            self.screen.add(Text(row, start, "-" * span, role="rule"))
+        fmt = str(a.get("format", "start")).strip().lower()
+        _emit_div(self.screen, row, start, span, typ, content, fmt)
 
     @staticmethod
     def _collapse_runs(runs, width):
@@ -3024,33 +3056,16 @@ class _DTLParser(HTMLParser):
         start = col
         if _bool_attr(a, "gap"):                         # 1-char gap at each end
             start, span = col + 1, max(1, span - 2)
-        if typ == "text":
-            # Inline <hp> in the divider text builds runs; the plain concatenation
-            # is what positions the text (FORMAT) and what a mono terminal shows.
-            text = (" ".join("".join(r[0] for r in runs).split()) if runs
-                    else " ".join(content.split()))[:span]
-            if not text:
-                return
-            fmt = str(a.get("format", "start")).strip().lower()
-            if fmt == "end":
-                off = span - len(text)
-            elif fmt == "center":
-                off = (span - len(text)) // 2
-            else:
-                off = 0
-            at = start + max(0, off)
-            if runs and any(r[1] or r[2] for r in runs):
-                # Keep the <hp> colour/highlight runs across the (whitespace-
-                # collapsed) text; rebuild the runs against the collapsed string.
-                self.screen.add(Text.rich(row, at, self._collapse_runs(runs, span),
-                                          role="rule"))
-            else:
-                self.screen.add(Text(row, at, text, role="rule"))
-        elif typ == "solid":
-            # A GE solid line — an unbroken rule, distinct from DASH's hyphens.
-            self.screen.add(GraphicText.rule(row, start, span, role="rule"))
-        else:                                            # dash (and the default)
-            self.screen.add(Text(row, start, "-" * span, role="rule"))
+        fmt = str(a.get("format", "start")).strip().lower()
+        # Inline <hp> in the divider text builds runs; the plain concatenation
+        # is what positions the text (FORMAT) and what a mono terminal shows.
+        if runs:
+            content = "".join(r[0] for r in runs)
+        rich = (self._collapse_runs(runs, span)
+                if typ == "text" and runs and any(r[1] or r[2] for r in runs) else None)
+        # SOLID is a GE line here — the one divider whose SOLID is graphic (#125).
+        _emit_div(self.screen, row, start, span, typ, content, fmt,
+                  graphic_solid=True, runs=rich)
 
     def _finalize_grpbox_title(self):
         """Bank the group-box title captured since <region GRPBOX> and stop
@@ -3262,12 +3277,7 @@ class _DTLParser(HTMLParser):
     def _fmt_offset(inner, fmt, mode):
         """FORMAT offset of an ``inner``-wide item (heading or data cell) within
         the ``fmt``-wide column: START 0, CENTER floor(slack/2), END slack."""
-        slack = max(0, fmt - inner)
-        if mode == "center":
-            return slack // 2
-        if mode == "end":
-            return slack
-        return 0
+        return _fmt_offset(inner, fmt, mode)
 
     def _pad_char(self, a):
         """Resolve PAD/PADC (on a <lstcol>, <dtafld>, or <dtacol>) to the fill
@@ -3638,9 +3648,10 @@ class _DTLParser(HTMLParser):
         def _divider(r):
             if div in ("none", ""):
                 return 0
-            if div != "blank":                       # solid / dash → a dashed rule
-                self.screen.add(Text(r, col, ("-" * width)[:width], N, role="rule"))
-            return 1                                  # blank → an empty spacer row
+            # SOLID and DASH are the same hyphen rule here (NOGRAPHIC). An
+            # unexpected value (this tag has no TEXT) falls through to a dash.
+            kind = div if div in ("blank", "solid", "dash") else "dash"
+            return _emit_div(self.screen, r, col, width, kind, intensity=N)
 
         r = row
         if divloc in ("before", "both"):
@@ -3657,9 +3668,8 @@ class _DTLParser(HTMLParser):
             self.screen.add(Text(r, col, line, H, role="heading"))
         else:
             t = text[:fmtwidth]
-            off = (max(0, (fmtwidth - len(t)) // 2) if fmt == "center"
-                   else max(0, fmtwidth - len(t)) if fmt == "end" else 0)
-            self.screen.add(Text(r, col + off, t, H, role="heading"))
+            self.screen.add(Text(r, col + self._fmt_offset(len(t), fmtwidth, fmt), t,
+                                 H, role="heading"))
         r += 1
         if divloc in ("after", "both"):
             r += _divider(r)
@@ -3729,7 +3739,7 @@ class _DTLParser(HTMLParser):
             # A bottom instruction anchors near the foot of the panel (leaving the
             # last row free, as ISPF keeps for the key area), dropping below the
             # body if the flow already reaches that far.
-            lines = self._wrap(text, max(1, self.screen.width - col - 1))
+            lines = _wrap(text, max(1, self.screen.width - col - 1))
             row = max(row, self.screen.depth - 1 - len(lines))
             for i, ln in enumerate(lines):
                 self.screen.add(Text(row + i, col, ln, DisplayIntensity.NORMAL,
@@ -3789,7 +3799,7 @@ class _DTLParser(HTMLParser):
             self.screen.add(Text(row, col, heading, h_int, color=h_col,
                                  highlight=h_hil, role="text"))
             body_col = col + len(head)
-            lines = self._wrap(text, max(1, self.screen.width - body_col - 1)) \
+            lines = _wrap(text, max(1, self.screen.width - body_col - 1)) \
                 if text else []
             for i, ln in enumerate(lines):
                 self.screen.add(Text(row + i, body_col, ln, DisplayIntensity.NORMAL,
@@ -3800,7 +3810,7 @@ class _DTLParser(HTMLParser):
             self._note_hang = body_col
             return
         # <note>: heading inline, body wrapped to the left margin.
-        lines = self._wrap((head + text).strip(),
+        lines = _wrap((head + text).strip(),
                            max(1, self.screen.width - col - 1))
         for i, ln in enumerate(lines):
             if i == 0 and (h_col or h_hil):   # colour just the heading run
@@ -3890,20 +3900,10 @@ class _DTLParser(HTMLParser):
             row = max(row, self.screen.depth - self._bmargin)
         # DIV draws a closing divider spanning the area (or its WIDTH).
         if da.get("div") not in (None, "none", ""):
-            div, col = da["div"], da["col"]
+            col = da["col"]
             span = da.get("width") or max(1, self.screen.width - col - 1)
-            if div == "text":
-                t = (da.get("divtext") or "")[:span]
-                fmt = da.get("divformat", "start")
-                off = (max(0, (span - len(t)) // 2) if fmt == "center"
-                       else max(0, span - len(t)) if fmt == "end" else 0)
-                if t:
-                    self.screen.add(Text(row, col + off, t, DisplayIntensity.NORMAL,
-                                         role="rule"))
-            elif div != "blank":
-                self.screen.add(Text(row, col, "-" * span, DisplayIntensity.NORMAL,
-                                     role="rule"))
-            row += 1
+            row += _emit_div(self.screen, row, col, span, da["div"],
+                             da.get("divtext") or "", da.get("divformat", "start"))
         if da.get("ctx") is not None:      # advance the enclosing flow past it
             da["ctx"]["row"] = row
 
@@ -4517,7 +4517,7 @@ class _DTLParser(HTMLParser):
             # Caption to the left, wrapped into its PMTWIDTH column; the choices
             # start past it on the same first row.
             width = sf["pmtwidth"] or (len(text) + 1)
-            for i, line in enumerate(self._wrap(text, max(1, width))):
+            for i, line in enumerate(_wrap(text, max(1, width))):
                 self.screen.add(Text(sf["row"] + i, col, line, role="prompt"))
             shift = col + width - sf["numcol"]
             if shift > 0:
@@ -4528,7 +4528,7 @@ class _DTLParser(HTMLParser):
             # Caption above the list, wrapped to the selection width; the choices
             # then flow below it.
             width = sf["selwidth"] or sf["pmtwidth"] or (self.screen.width - col - 1)
-            lines = self._wrap(text, max(1, width))
+            lines = _wrap(text, max(1, width))
             for i, line in enumerate(lines):
                 self.screen.add(Text(sf["row"] + i, col, line, role="prompt"))
             sf["row"] += len(lines)
@@ -4772,16 +4772,14 @@ class _DTLParser(HTMLParser):
             start, width = start + gutter, max(1, width - 2 * gutter)
         typ = str(a.get("type", "none")).strip().lower()
         text = " ".join(content.split())
-        N = DisplayIntensity.NORMAL
+        # SOLID/DASH are hyphen rules. Any other type with caption text is the
+        # TEXT layout (a bare <chdiv>caption</chdiv> included); NONE with no
+        # text is a blank separator row (draw nothing, still consume the row).
         if typ in ("solid", "dash"):
-            self.screen.add(Text(row, start, ("-" * width)[:width], N, role="rule"))
-        elif text:                       # TYPE=TEXT / bare text: the caption, justified
-            t = text[:width]
+            _emit_div(self.screen, row, start, width, typ)
+        elif text:
             fmt = str(a.get("format", "start")).strip().lower()
-            off = (max(0, (width - len(t)) // 2) if fmt == "center"
-                   else max(0, width - len(t)) if fmt == "end" else 0)
-            self.screen.add(Text(row, start + off, t, N, role="rule"))
-        # TYPE=NONE with no text → a blank separator row (draw nothing).
+            _emit_div(self.screen, row, start, width, "text", text, fmt)
         sf["row"] = row + 1
 
     def _emit_chofld(self, a, description, row, desccol, desclen, color):
@@ -5100,18 +5098,7 @@ class MessageCatalog:
         # display line), rather than reflowing the words to WIDTH.
         if self.attrs.get(msgid.upper(), {}).get("format") == "asis":
             return [ln.rstrip() for ln in text.splitlines()] or [""]
-        words, out, cur = text.split(), [], ""
-        for w in words:
-            if not cur:
-                cur = w
-            elif len(cur) + 1 + len(w) <= width:
-                cur += " " + w
-            else:
-                out.append(cur)
-                cur = w
-        if cur:
-            out.append(cur)
-        return out or [""]
+        return _wrap(text, width)
 
 
 def load_messages(source: str) -> MessageCatalog:
