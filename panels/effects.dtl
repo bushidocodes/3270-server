@@ -1,0 +1,14 @@
+<!DOCTYPE DM SYSTEM>
+<!-- Effects demo. Type EFFECTS on the ISPF option line (the bundled menu is
+     unchanged; the session recognises the command). The animation — a GE box,
+     a filling bar, a marquee, and a moving sprite — is effects.py played with
+     the frame scheduler. This panel is the title and the key that leaves.
+     PF3 returns to the Primary Option Menu once the keyboard unlocks. -->
+<panel name="effects">Effects
+  <topinst>Graphic box, filling bar, scrolling line, and a moving sprite.</topinst>
+  <botinst>PF3 returns to the Primary Option Menu.</botinst>
+  <keyl name="EFFKEYS">
+    <keyi key="PF3" cmd="EXIT">Return</keyi>
+    <keyi key="PF15" cmd="EXIT">Return</keyi>
+  </keyl>
+</panel>

@@ -1342,3 +1342,58 @@ def test_s3270_animation_frames_render_and_unlock_on_the_last():
                for _text, status, outcome in results
                if outcome == "ok" and status.split()[-1][:1].isdigit()]
     assert elapsed and max(elapsed) >= 1.5, (elapsed, out[-800:])
+
+
+def test_s3270_effects_demo_renders_and_unlocks():
+    """The EFFECTS command plays the demo and the keyboard is unlocked at the end.
+
+    Log on, type EFFECTS, and Enter. Enter locks the keyboard; the scheduler
+    keeps it locked until the last frame, which is what lets the next action
+    run. The screen then shows the box, the filled bar, the marquee, the
+    sprite, and DONE. PF3 returns to the Primary Option Menu. Skipped when no
+    s3270/ws3270 is installed, same as the other smoke tests.
+    """
+    _require_emulator()
+    port = _serve_one_client()
+    out, trace = _drive_traced(port, [
+        "Wait(20,InputField)",
+        "String(IBMUSER)", "Tab()", "String(SYS1)", "Enter()",
+        "Wait(20,Output)",           # ISPF menu, cursor in the option field
+        "String(EFFECTS)", "Enter()",
+        "Wait(5,Unlock)",            # the last frame restored the keyboard
+        "Ascii()",
+        "PF(3)",
+        "Wait(10,Output)",
+        "Ascii()",
+        "Quit()",
+    ])
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+
+    results = _action_results(out)
+    screens = [text for text, _status, outcome in results if "DONE" in text]
+    assert screens, out[-2000:]
+    screen = screens[-1]
+    assert "Effects" in screen, screen
+    assert "DEMO" in screen, screen
+    assert "<*>" in screen, screen
+    assert "#" * 8 in screen, screen
+    # GE line drawing: Unicode box glyphs, or the emulator's ASCII fallback.
+    assert ("─" in screen) or ("-" * 8 in screen) or ("┌" in screen), screen
+    assert out.find("DONE") < out.rfind("ISPF Primary Option Menu"), out[-1500:]
+
+    unlock = [status for text, status, outcome in results
+              if outcome == "ok" and not text and status.startswith("U ")]
+    assert unlock, out[-1500:]
+
+    # The Enter that started the demo locked the keyboard. Erase/Write of the
+    # panel clears OIA_TWAIT (traced as Keyboard unlock(ctlr_write)) but leaves
+    # OIA_LOCKED set; only the last frame's restoring Write clears that lock.
+    done = trace.rfind("'DONE")
+    assert done != -1, trace[-2500:]
+    lock = trace.rfind("Keyboard lock(key_AID)", 0, done)
+    assert lock != -1, trace[-2500:]
+    assert "Keyboard unlock(do_reset)" not in trace[lock:done], trace[lock:done][-800:]
+    assert trace[lock:done].count("Write(reset,restore)") == 1
+    assert trace.find("Keyboard unlock(do_reset)", done) != -1, trace[done:done + 800]
+    assert trace.rfind("GraphicEscape", lock, done) != -1, trace[-2500:]
+    assert trace.rfind("RepeatToAddress", lock, done) != -1, trace[-2500:]
