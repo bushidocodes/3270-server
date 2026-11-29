@@ -9,7 +9,8 @@ import pathlib
 
 import pytest
 
-from dtl import load_dtl, load_panel, load_messages, load_message_member, DTLError
+from dtl import (load_dtl, load_panel, load_messages, load_message_member,
+                 DTLError, _DTLParser)
 from screen import (Screen, Text, Field, DisplayIntensity, Color, Highlight, SA,
                     Outline, GraphicText, Line)
 from server import to_ebcdic
@@ -6179,3 +6180,72 @@ def test_malformed_attributes_do_not_raise_raw_conversion_errors():
     # <msg msgid> minimized passed the presence check, then AttributeError on .upper().
     with pytest.raises(DTLError):
         load_dtl('<msgmbr name="M"><msg msgid>hi</msg></msgmbr>')
+
+
+# ── tag dispatch registries (#377) ───────────────────────────────────────────
+
+def test_emit_current_dispatches_through_the_tag_registry():
+    """Content elements emit through ``_EMIT_HANDLERS``, not an if/elif chain.
+
+    A tag that is both flow text and a specialised element (a list item, a
+    heading, a note, preformatted lines) must keep the specialised handler.
+    Swapping one entry must change only that tag, which is what shows the
+    lookup is actually used.
+    """
+    handlers = _DTLParser._EMIT_HANDLERS
+    text = handlers["p"]
+    for tag in ("li", "dt", "dd", "pt", "pd", "lines", "xmp",
+                "note", "nt", "h1", "h2", "h3", "h4"):
+        assert handlers[tag] is not text
+    for tag in ("divider", "textseg", "lstgrp", "lstcol", "grphdr", "dtafld",
+                "cmdarea", "choice", "chdiv", "msg", "checki", "xlati",
+                "figcap", "info", "lp", "attention", "caution", "warning",
+                "topinst", "pnlinst", "botinst"):
+        assert callable(handlers[tag])
+
+    plain = load_dtl("<panel><area><info>Hello</info></area></panel>")
+    assert any(getattr(it, "text", None) == "Hello" for it in plain.items)
+
+    def marker(self, tag, a, content, runs):
+        self.screen.add(Text(0, 1, "FROM-REGISTRY"))
+
+    original = handlers["info"]
+    handlers["info"] = marker
+    try:
+        patched = load_dtl("<panel><area><info>Hello</info></area></panel>")
+    finally:
+        handlers["info"] = original
+    assert any(getattr(it, "text", None) == "FROM-REGISTRY" for it in patched.items)
+    assert all(getattr(it, "text", None) != "Hello" for it in patched.items)
+
+
+def test_self_closing_tags_close_through_one_shared_set():
+    """Self-closing tags that share an end-tag body are one set membership.
+
+    Skip directives, an empty selection field, ``<varlist>`` and ``<msgmbr>``
+    close differently and stay outside the set. Dropping a member stops that
+    tag taking the end-tag path.
+    """
+    close_tags = _DTLParser._STARTEND_CLOSE_TAGS
+    for tag in ("ul", "ol", "sl", "dl", "parml", "notel", "dtafldd", "keyl",
+                "keyi", "msg", "checki", "xlati", "assignl", "varclass",
+                "lstfld", "lstgrp", "lstcol", "cmdtbl", "cmd", "ab", "abc",
+                "pdc", "area", "region", "info", "choice", "dtafld"):
+        assert tag in close_tags
+    for tag in ("selfld", "varlist", "msgmbr", "comment", "copyr", "compopt",
+                "generate", "source", "divider"):
+        assert tag not in close_tags
+
+    empty = load_dtl('<panel><ul/></panel>')
+    explicit = load_dtl('<panel><ul></ul></panel>')
+    assert empty.render() == explicit.render()
+
+    closed = load_dtl('<panel><keyl name="KEYS"/></panel>')
+    assert closed.keylist_name == "KEYS"
+
+    _DTLParser._STARTEND_CLOSE_TAGS = close_tags - {"keyl"}
+    try:
+        left_open = load_dtl('<panel><keyl name="KEYS"/></panel>')
+    finally:
+        _DTLParser._STARTEND_CLOSE_TAGS = close_tags
+    assert left_open.keylist_name is None
