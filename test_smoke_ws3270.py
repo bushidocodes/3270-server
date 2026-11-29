@@ -84,8 +84,9 @@ def _serve_one_client(tls_context=None, starttls=False):
 
 def _host_arg(port, tls=False, basic=False):
     """The emulator's host argument. ``tls`` prepends the ``L:`` prefix (implicit
-    TLS); ``basic`` prepends ``N:`` (no TN3270E) to force the basic-TN3270 path,
-    which is the only mode in which x3270 answers a Read Partition Query."""
+    TLS); ``basic`` prepends ``N:`` (no TN3270E) to force the basic-TN3270 path.
+    x3270-family emulators answer a Read Partition Query in both modes; under
+    TN3270E the session must be bound first (RFC 2355)."""
     prefix = ("L:" if tls else "") + ("N:" if basic else "")
     return f"{prefix}127.0.0.1:{port}"
 
@@ -843,8 +844,12 @@ def test_ws3270_renders_graphic_escape_line_drawing():
 def _query_one_terminal():
     """Negotiate a real client and run the production `query_terminal` against it,
     capturing the resulting model — so a smoke test can assert what the server
-    discovered from a real terminal's Query Reply. Returns (port, result, thread);
-    result["model"] is filled once the client has been queried."""
+    discovered from a real terminal's Query Reply. TN3270E sessions are framed
+    with the 5-byte header and, when BIND-IMAGE was negotiated, bound *before*
+    the Query — the same order as ``handle_client``. An x3270-family client
+    ignores 3270-DATA until it has seen that BIND, so querying first never
+    gets a reply. Returns (port, result, thread); result["model"] is filled
+    once the client has been queried."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -857,7 +862,15 @@ def _query_one_terminal():
         try:
             conn, _ = srv.accept()
             model, _ = server.tn3270_negotiate(conn)
-            result["model"] = server.query_terminal(conn, model)
+            sock = conn
+            if model.tn3270e:
+                sock = server.TN3270EStream(
+                    conn, responses=model.tn3270e_responses, sysreq=model.tn3270e_sysreq,
+                    bind_image=model.tn3270e_bind_image,
+                    contention=model.tn3270e_contention)
+                if model.tn3270e_bind_image:
+                    sock.send_bind()
+            result["model"] = server.query_terminal(sock, model)
         except Exception as exc:            # pragma: no cover - diagnostics only
             result["err"] = repr(exc)
         finally:
@@ -868,6 +881,35 @@ def _query_one_terminal():
     t = threading.Thread(target=serve, daemon=True)
     t.start()
     return port, result, t
+
+
+def test_ws3270_tn3270e_answers_read_partition_query():
+    """A TN3270E s3270/ws3270 answers Read Partition Query once the session is
+    bound. Usable area, colour, highlighting, and character sets / Graphic
+    Escape fold into the model from that reply."""
+    _require_emulator()
+    port, result, t = _query_one_terminal()
+    _out, trace = _drive_traced(port, ["Wait(4,Output)", "Quit()"])
+    t.join(5)
+
+    model = result.get("model")
+    assert model is not None, result
+    assert model.tn3270e is True
+    assert server.QR_USABLE_AREA in model.query_caps
+    assert server.QR_COLOR in model.query_caps
+    assert server.QR_HIGHLIGHT in model.query_caps
+    assert server.QR_CHARSETS in model.query_caps
+    assert model.color is True
+    assert model.graphic_escape is True
+    # Model 2's usable area is 24x80, inside the 12-bit addressing cap (#348).
+    assert (model.alt_rows, model.alt_cols) == (24, 80)
+    assert model.alt_rows * model.alt_cols <= server.MAX_ADDRESSABLE_CELLS
+    assert model.base_cgcsgid is not None
+    assert (model.base_cgcsgid & 0xFFFF) == 37
+    assert any((cg & 0xFFFF) == 310 for (_s, _f, _l, cg) in model.char_sets), model.char_sets
+    assert "ReadPartition" in trace, trace[-2000:]
+    assert "QueryReply" in trace, trace[-2000:]
+    assert "WriteStructuredField error" not in trace, trace[-2000:]
 
 
 def test_ws3270_charset_discovery_reports_graphic_escape():

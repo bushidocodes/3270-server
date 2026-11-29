@@ -489,14 +489,14 @@ class TerminalModel:
     tn3270e_sysreq: bool = False     # TN3270E SYSREQ function agreed
     tn3270e_bind_image: bool = False  # TN3270E BIND-IMAGE function agreed
     tn3270e_contention: bool = False  # TN3270E CONTENTION-RESOLUTION function agreed
-    # QCODEs the terminal advertised in its Query Reply (basic-TN3270 -E only),
+    # QCODEs the terminal advertised in its Query Reply,
     # e.g. {0x81, 0x85, 0x86, 0x87}. Empty when no Query was answered.
     query_caps: frozenset = frozenset()
     # The active inbound reply mode (#112): RM_FIELD (the default — text only),
     # RM_EXTENDED_FIELD or RM_CHARACTER (modified fields carry extended attributes
     # as SA orders). Raised by request_reply_mode when the terminal advertises
-    # QR_REPLY_MODES; stays RM_FIELD otherwise (and always under TN3270E, where the
-    # Query is unanswered).
+    # QR_REPLY_MODES; stays RM_FIELD when the Query was not answered or did not
+    # list reply modes.
     reply_mode: int = 0     # RM_FIELD
     # Decoded from the Character Sets Query Reply (0x85) payload, so the send path
     # can gate features on what the terminal actually supports (see query_terminal).
@@ -519,9 +519,9 @@ def parse_terminal_type(term_type: str) -> TerminalModel:
 
     Understands the IBM ``IBM-<device>-<model>[-E]`` convention (3278 mono /
     3279 colour, models 2–5) and ``IBM-DYNAMIC``. Anything unrecognised — an
-    empty string, ``IBM-DYNAMIC`` (whose real size comes from a Query Reply we
-    do not yet implement), or a model outside 2–5 — falls back to model 2, the
-    universal 24x80 baseline, so the session always has a usable geometry.
+    empty string, ``IBM-DYNAMIC`` (whose real size arrives later in the Query
+    Reply), or a model outside 2–5 — falls back to model 2, the universal
+    24x80 baseline, so the session always has a usable geometry.
     """
     t = (term_type or "").strip().upper()
     extended = t.endswith("-E")
@@ -529,9 +529,8 @@ def parse_terminal_type(term_type: str) -> TerminalModel:
     parts = core.split("-")
     device = parts[1] if len(parts) > 1 else ""
     # Colour-capable if a 3279 (colour device) or any extended-data-stream (-E)
-    # terminal: -E means it accepts extended field attributes (colour/highlight),
-    # and modern emulators report 3278-...-E yet display colour and don't answer a
-    # Read Partition Query — so -E is the capability signal we have.
+    # terminal: -E means it accepts extended field attributes (colour/highlight).
+    # This is only the pre-Query guess; a Query Reply that omits Colour wins.
     color = device == "3279" or extended
     model = 2
     if len(parts) > 2 and parts[2].isdigit() and int(parts[2]) in _MODEL_DIMENSIONS:
@@ -604,9 +603,9 @@ def request_reply_mode(client_socket, model: "TerminalModel",
     carry extended attributes, and record the active mode on the returned model.
 
     Sent only when the terminal advertised **Reply Modes** in its Query Reply
-    (``QR_REPLY_MODES`` in ``query_caps``) — i.e. basic-TN3270 ``-E`` terminals;
-    a TN3270E session never answers the Query, so it stays in Field mode. A terminal
-    that doesn't support the mode is left in Field mode (``model`` unchanged)."""
+    (``QR_REPLY_MODES`` in ``query_caps``), whether the session is basic TN3270
+    or TN3270E. A terminal that doesn't support the mode — including one that
+    never answered the Query — is left in Field mode (``model`` unchanged)."""
     if QR_REPLY_MODES not in model.query_caps or mode == RM_FIELD:
         return model
     record = _iac_escape(set_reply_mode(mode, attrs)) + bytes([IAC, EOR])
@@ -747,22 +746,23 @@ def query_terminal(client_socket, model: "TerminalModel") -> "TerminalModel":
     """Ask an extended-data-stream terminal to describe itself and fold the
     reply into ``model``.
 
-    Sent only for **basic-TN3270** extended (``-E``) terminals. Under TN3270E the
-    DEVICE-TYPE sub-negotiation has already identified the terminal, and real
-    TN3270E emulators (e.g. ws3270) do not answer a Read Partition Query — sending
-    one there only stalls the session — so it is skipped. We also wait only
-    briefly for the reply (:data:`QUERY_REPLY_TIMEOUT`) so a base terminal that
-    ignores the Query can't block.
+    Sent for every extended (``-E``) terminal, in basic TN3270 and in TN3270E,
+    and for ``IBM-DYNAMIC``, whose real size is not in the device-type string.
+    RFC 2355 requires those clients to answer a Read Partition Query. A base
+    terminal is not queried. The wait is only :data:`QUERY_REPLY_TIMEOUT`, so a
+    client that stays silent cannot stall the session; on silence, error, or a
+    non-reply, ``model`` is returned unchanged.
 
     A **Query List (All)** is sent so the terminal enumerates its whole
     capability set (see :func:`read_partition_query_list`). The reply's usable
-    area becomes the model's authoritative alternate size, the advertised QCODEs
-    are recorded on the model (``query_caps``), and colour support is taken from
+    area becomes the model's authoritative alternate size when it fits in
+    12-bit addressing, the advertised QCODEs are recorded (``query_caps``,
+    which is how highlighting is remembered), and colour support is taken from
     the reply — so a terminal that does *not* report colour overrides the
-    type-string guess. On any error, silence, or non-reply, ``model`` is
-    returned unchanged.
+    type-string guess. Character sets, Graphic Escape, and the base CGCSGID
+    are recorded from the Character Sets reply.
     """
-    if not model.extended or model.tn3270e:
+    if not (model.extended or model.term_type == "IBM-DYNAMIC"):
         return model
     # Frame the WSF as a 3270 record: IAC-escape it (the partition byte is 0xFF,
     # which the Telnet layer would otherwise read as a command) and terminate it
@@ -1396,13 +1396,19 @@ def handle_client(client_socket, addr):
                                       sysreq=model.tn3270e_sysreq,
                                       bind_image=model.tn3270e_bind_image,
                                       contention=model.tn3270e_contention)
-    # Ask an extended terminal to describe itself (real size, colour); a base
-    # terminal is left untouched. Uses the 60s negotiation timeout still in
-    # effect, so a silent client can't wedge the session before the 600s below.
+    # BIND-IMAGE clients ignore 3270-DATA until the LU-LU session is bound
+    # (RFC 2355 §10.3). The Query and Set Reply Mode below are 3270-DATA, so
+    # bind first — an x3270-family TN3270E session otherwise never answers the
+    # Query, and being bound is also what lets the client's ATTN key reach us.
+    if model.tn3270e_bind_image:
+        client_socket.send_bind()
+    # Ask an -E or IBM-DYNAMIC terminal to describe itself. A base terminal is
+    # left untouched. The query waits only QUERY_REPLY_TIMEOUT, so a silent
+    # client cannot wedge the session.
     model = query_terminal(client_socket, model)
     # If the terminal advertised Reply Modes, switch it to a richer inbound reply
-    # mode so a modified field's extended attributes come back with it (#112). A
-    # no-op under TN3270E (the Query is unanswered, so no reply-modes capability).
+    # mode so a modified field's extended attributes come back with it (#112).
+    # A no-op when the Query was unanswered or did not list reply modes.
     model = request_reply_mode(client_socket, model)
     client_socket.settimeout(600)
     # Everything discovered about this session, as one explicit value (#352):
@@ -1415,11 +1421,6 @@ def handle_client(client_socket, addr):
     ctx = SessionContext(code_page=code_page_for_model(model),
                          color=_wants_color(model), model=model)
     activate_session(ctx)
-    # If BIND-IMAGE was negotiated, bind the LU-LU session before the first
-    # screen: the client won't accept 3270-DATA until it has seen a BIND, and
-    # being bound is what lets its ATTN key reach us (RFC 2355 §10.3).
-    if model.tn3270e_bind_image:
-        client_socket.send_bind()
 
     # Negotiation settled: hand the connection to the application (session.py,
     # #351), with the session context passed explicitly (#352). From here on the
