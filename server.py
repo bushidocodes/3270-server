@@ -372,11 +372,15 @@ class TN3270EStream:
     def _next_unit(self):
         """One framing unit from ``_rxbuf``: ``("record", bytes-before-IAC-EOR)``
         or ``("cmd", command-byte)`` for a standalone Telnet command (AO/IP/…).
-        Processes the Telnet layer — IAC IAC is data, IAC EOR ends a record,
-        option triplets and SB…SE are spliced out — reading as needed."""
+        Processes the Telnet layer — IAC IAC collapses to one data 0xFF, IAC EOR
+        ends a record, option triplets and SB…SE are spliced out — reading as
+        needed."""
+        # ``i`` persists across reads. Collapsing IAC IAC deletes the escape
+        # byte in place; restarting at 0 would treat the remaining 0xFF as a
+        # new Telnet command (and 0xFF 0xEF as a false end-of-record).
+        buf = self._rxbuf
+        i = 0
         while True:
-            buf = self._rxbuf
-            i = 0
             while i < len(buf):
                 if buf[i] != IAC:
                     i += 1
@@ -388,8 +392,9 @@ class TN3270EStream:
                     rec = bytes(buf[:i])
                     del buf[:i + 2]
                     return ("record", rec)
-                if c == IAC:                     # escaped 0xFF → data
-                    i += 2
+                if c == IAC:                     # IAC IAC → one 0xFF data byte
+                    del buf[i]
+                    i += 1
                     continue
                 if c in (WILL, WONT, DO, DONT):  # a mid-session option: splice out
                     del buf[i:i + 3]
@@ -952,9 +957,9 @@ def read_client_input(client_socket):
     redisplays the panel. Plain TN3270 sockets have no such signalling, so they
     read a record and parse it directly.
 
-    Returns ``(aid, fields, cursor)`` or ``None`` on disconnect. A SYSREQ session
-    that logs off raises :class:`_SessionLogoff`, unwinding to
-    :func:`_client_thread`.
+    Returns ``(aid, fields, cursor)`` or ``None`` on disconnect or an empty
+    record. A SYSREQ session that logs off raises :class:`_SessionLogoff`,
+    unwinding to :func:`_client_thread`.
     """
     if isinstance(client_socket, TN3270EStream):
         while True:
@@ -968,6 +973,12 @@ def read_client_input(client_socket):
             if ev[0] == "attn":
                 _handle_attn(client_socket)
                 continue
+            # A record of length <= 5 has no AID byte once the 5-byte header is
+            # stripped. The plain path returns None for an empty record; do the
+            # same so a header-only TN3270E 3270-DATA record doesn't IndexError
+            # inside _parse_3270_reply (#368).
+            if not ev[2]:
+                return None
             # The session loops read field text; the reply-mode attributes (4th
             # element) are available via _parse_3270_reply for a caller that wants
             # them, but aren't threaded through the 3-tuple here.

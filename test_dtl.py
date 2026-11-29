@@ -494,6 +494,73 @@ def test_hp_intense_var_resolves_intensity():
     assert s.items[1] == Text(0, 3, "Y", DisplayIntensity.HIGH, role="text")
 
 
+def test_stray_or_nested_hp_end_tag_does_not_abort_panel_load():
+    # A second </hp> after the phrase has already closed — or the outer end tag
+    # of a nested <hp>, which is not stacked — used to unpack _hp is None and
+    # abort the whole panel with TypeError. The extra end tag is ignored; the
+    # text already captured, including the open phrase's emphasis, stays.
+    stray = load_dtl(
+        '<panel name=x>Title<p>a <hp color="red">b</hp> c</hp> d</p></panel>'
+    )
+    body = next(it for it in stray.items if isinstance(it, Text) and "b" in it.text)
+    assert body.text == "a b c d"
+    assert body.runs == [
+        ("a ", None, None),
+        ("b", Color.RED, None),
+        (" c d", None, None),
+    ]
+
+    nested = load_dtl(
+        '<panel><info><hp color="red">a<hp color="blue">b</hp>c</hp></info></panel>'
+    )
+    assert nested.items[0].text == "abc"
+    assert nested.items[0].runs == [
+        ("a", None, None),
+        ("b", Color.BLUE, None),
+        ("c", None, None),
+    ]
+
+
+def test_hp_rp_inside_field_or_choice_keeps_the_phrase_text():
+    # #371: an <hp> or <rp> inside <dtafld>, <cmdarea>, or <choice> text used to
+    # flush the element at the tag, so the emphasised phrase and everything
+    # after it disappeared. Emphasis runs are not applied on these elements;
+    # the phrase stays in the captured text, and the panel renders like the
+    # same markup with the tags removed. Covers a nested <dtafldd> prompt and
+    # the reported omitted-end-tag form.
+    cases = [
+        ('<panel name=x>T<dtafld datavar=A entwidth=8>'
+         'Enter <hp>user id</hp> here',
+         '<panel name=x>T<dtafld datavar=A entwidth=8>'
+         'Enter user id here'),
+        ('<panel><dtafld datavar="A" entwidth="8">'
+         'See <rp help="guide">the guide</rp> now</dtafld></panel>',
+         '<panel><dtafld datavar="A" entwidth="8">'
+         'See the guide now</dtafld></panel>'),
+        ('<panel><dtafld datavar="A" entwidth="8">'
+         '<dtafldd>Enter <hp color="red">user id</hp> here</dtafldd>'
+         '</dtafld></panel>',
+         '<panel><dtafld datavar="A" entwidth="8">'
+         '<dtafldd>Enter user id here</dtafldd></dtafld></panel>'),
+        ('<panel><cmdarea entwidth="8">'
+         'Option <hp>===></hp></cmdarea></panel>',
+         '<panel><cmdarea entwidth="8">Option ===></cmdarea></panel>'),
+        ('<panel><cmdarea entwidth="8">'
+         'Option <rp>===></rp> now</cmdarea></panel>',
+         '<panel><cmdarea entwidth="8">Option ===> now</cmdarea></panel>'),
+        ('<panel><selfld type="menu">'
+         '<choice>Alpha <hp>Beta</hp> Gamma</choice></selfld></panel>',
+         '<panel><selfld type="menu">'
+         '<choice>Alpha Beta Gamma</choice></selfld></panel>'),
+        ('<panel><selfld type="menu">'
+         '<choice>Alpha <rp>Beta</rp> Gamma</choice></selfld></panel>',
+         '<panel><selfld type="menu">'
+         '<choice>Alpha Beta Gamma</choice></selfld></panel>'),
+    ]
+    for marked, plain in cases:
+        assert load_dtl(marked).render() == load_dtl(plain).render(), marked
+
+
 def test_dtafld_emits_prompt_then_field():
     s = load_dtl(
         '<panel><dtafld datavar="userid" '
@@ -1016,6 +1083,37 @@ def test_choice_unavail_is_dimmed_and_unselectable():
     dimmed = [it for it in s.items if getattr(it, "role", None) == "unavail"]
     assert len(dimmed) == 3                                     # num/name/desc of the row
     assert all(_role_colour(it.color, it.role) is Color.BLUE for it in dimmed)
+
+
+def test_choice_unavail_variable_resolves_like_pdc():
+    # <choice unavail=varname> greys the choice when the dialog variable is
+    # true, the same way <pdc unavail=varname> does. A false value leaves it
+    # selectable at the usual high intensity. A bare <choice unavail> stays
+    # unconditionally unavailable (see the test above).
+    from screen import Color, _role_colour
+    src = (
+        '<panel><selfld type=menu>'
+        '<choice selchar="1" name="Ok" match="A">available'
+        '<choice selchar="2" name="No" match="B" unavail="myflag">disabled'
+        '</selfld></panel>'
+    )
+    on = load_dtl(src, MYFLAG="1")
+    assert "A" in on.selections and "B" not in on.selections
+    assert "B" not in on.selection_rows.values()
+    dimmed = [it for it in on.items if getattr(it, "role", None) == "unavail"]
+    assert len(dimmed) == 3                                     # num/name/desc of the row
+    assert all(_role_colour(it.color, it.role) is Color.BLUE for it in dimmed)
+    number = next(it for it in dimmed if it.text.strip() == "2")
+    assert number.intensity == DisplayIntensity.NORMAL
+
+    off = load_dtl(src, MYFLAG="0")
+    assert set(off.selections) == {"A", "B"}
+    assert "B" in off.selection_rows.values()
+    number = next(it for it in off.items
+                  if isinstance(it, Text) and it.text.strip() == "2")
+    assert number.intensity == DisplayIntensity.HIGH
+    assert number.role == "num"
+    assert not any(getattr(it, "role", None) == "unavail" for it in off.items)
 
 
 # ── <ps> point-and-shoot fields (#115) ───────────────────────────────────────

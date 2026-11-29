@@ -330,6 +330,90 @@ def test_header_seq_bytes_are_iac_escaped():
         assert record[5:] == bytes([ERASE_WRITE]) + b"SCREEN" + bytes([IAC])
 
 
+class _InboundSock:
+    """A fake socket that returns one preset chunk, then EOF."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def recv(self, n):
+        data, self._data = self._data, b""
+        return data
+
+
+@pytest.mark.parametrize("header", [
+    bytes([0x00, 0x00, 0x00, 0x00, 0x00]),  # 5-byte header, no 3270 payload
+    bytes([0x00]),                            # shorter than a header
+])
+def test_empty_tn3270e_3270_data_record_returns_none(header):
+    # next_event strips the 5-byte TN3270E header, so a record of length <= 5
+    # yields an empty payload. _parse_3270_reply indexes buffer[0] for the AID;
+    # the plain-socket path returns None for that empty record, and the
+    # TN3270E path must do the same instead of raising IndexError (#368).
+    from server import TN3270EStream, read_client_input
+
+    wire = header + bytes([IAC, EOR])
+    assert read_client_input(TN3270EStream(_InboundSock(wire))) is None
+
+
+class _FeedSock:
+    """recv() yields preset chunks, then b'' — a client write, possibly split."""
+
+    def __init__(self, *chunks):
+        self._chunks = list(chunks)
+
+    def recv(self, n):
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+def _escaped(logical):
+    """Telnet-escape a logical record and terminate it with IAC EOR."""
+    return logical.replace(b"\xff", b"\xff\xff") + bytes([IAC, EOR])
+
+
+def test_inbound_iac_iac_is_collapsed():
+    # RFC 2355 §3.5: an inbound 0xFF — in the 5-byte header or in the 3270
+    # payload — arrives doubled as IAC IAC. The TN3270E framer must collapse
+    # that pair to one data byte, the way read_record does for a plain socket.
+    # Leaving both bytes doubles a payload 0xFF and, at seq 0x00FF, shifts the
+    # AID off by one (issue #366). Each record is delivered whole and again
+    # split just after the first complete escape, so a collapse that the next
+    # read re-scans as a fresh IAC (0xFF 0xEF looking like end-of-record) fails.
+    from server import TN3270EStream
+
+    def deliveries(logical):
+        wire = _escaped(logical)
+        pair = wire.find(b"\xff\xff")
+        assert pair != -1 and pair + 2 < len(wire)
+        return ((wire,), (wire[:pair + 2], wire[pair + 2:]))
+
+    def assert_record(logical, payload):
+        for chunks in deliveries(logical):
+            st = TN3270EStream(_FeedSock(*chunks))
+            assert st.next_event() == ("record", logical[0], payload)
+
+    # A field byte of 0xFF: the client sent one 0xFF, not two.
+    field = bytes([ENTER, 0xC1, 0x40, 0x11, 0xC1, 0x40, 0xC8, IAC, 0xC9])
+    assert_record(bytes(5) + field, field)
+
+    # Header seq 0x00FF and 0xFFEF. Left doubled, 0xFFEF's low byte sits right
+    # after the escape, so a re-scan reads that 0xFF 0xEF as end-of-record.
+    for seq in (0x00FF, 0xFFEF):
+        header = bytes([0x00, 0x00, 0x00, (seq >> 8) & 0xFF, seq & 0xFF])
+        assert_record(header + bytes([ENTER]), bytes([ENTER]))
+
+    # A RESPONSE ack for the server's own seq 0x00FF is parsed from the same
+    # bytes; an uncollapsed pair makes on_response drop the wrong _pending entry.
+    header = bytes([E_DT_RESPONSE, 0x00, 0x00, 0x00, IAC])
+    logical = header + bytes([0x00])
+    for chunks in deliveries(logical):
+        st = TN3270EStream(_FeedSock(*chunks), responses=True)
+        st._pending[0x00FF] = (b"SCREEN", 0)
+        assert st.next_event() is None                 # ack consumed, then EOF
+        assert st.last_response == (0x00FF, True, 0x00)
+        assert 0x00FF not in st._pending
+
+
 def test_client_declining_responses_gets_no_response_flag(e_session):
     # A client that agrees an empty FUNCTIONS set gets plain no-response headers.
     leftover, _ = _negotiate_e(e_session, responses=False)

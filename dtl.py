@@ -548,7 +548,14 @@ class _DTLParser(HTMLParser):
         self._hp = (self._text_colour(a), self._hp_hilite(a), self._hp_intensity(a))
 
     def _end_hp(self):
-        """Close the open <hp>: bank its text as an emphasised run."""
+        """Close the open <hp>: bank its text as an emphasised run.
+
+        A stray end tag — no phrase is open — is a no-op. That is a second
+        ``</hp>``/``</rp>`` after the phrase already closed, or the outer end
+        tag of a nested ``<hp>`` (nesting is not stacked). Unpacking ``_hp``
+        when it is None aborted the whole panel with TypeError."""
+        if self._hp is None:
+            return
         color, hilite, intensity = self._hp
         self._runs.append(("".join(self._chars), color, hilite, intensity))
         self._chars = []
@@ -593,8 +600,8 @@ class _DTLParser(HTMLParser):
         # Inline/annotating tags (<hp>/<ps>/<scrfld>/…) and non-rendering
         # directive blocks dispatch BEFORE the implicit flush below: they do not
         # close the open content element. A handler returns True when it consumed
-        # the tag (an <hp>/<rp> outside a text element declines and falls through
-        # to the ordinary block handling).
+        # the tag (an <hp>/<rp> outside a text, divider, field, or choice element
+        # declines and falls through to the ordinary block handling).
         inline = self._START_INLINE.get(tag)
         if inline is not None and inline(self, tag, a):
             return
@@ -632,6 +639,13 @@ class _DTLParser(HTMLParser):
         # (reference phrase — a hypertext link to another help panel) is the same
         # kind of inline emphasis; with no explicit emphasis it renders underlined,
         # the CUA point-and-shoot link style.
+        # A field or choice caption may contain <hp>/<rp> too. Emphasis runs are
+        # only implemented for text and divider elements, so consume the tag
+        # without opening a run: the phrase text keeps accumulating into the
+        # caption instead of the implicit flush emitting the element early
+        # and discarding the rest (#371).
+        if self._tag in _FIELD_TAGS or self._tag == "choice":
+            return True
         if not (self._tag in _TEXT_TAGS or self._tag == "divider"):
             return False
         self._begin_hp(a)
@@ -1548,7 +1562,8 @@ class _DTLParser(HTMLParser):
         # Inline/annotating end tags dispatch BEFORE the implicit flush below:
         # they must not close the enclosing content element. A handler returns
         # True when it consumed the tag (an </hp>/</rp> with no open runs
-        # declines and falls through to the ordinary block handling).
+        # declines and falls through, except inside a field or choice, where it
+        # is consumed so the rest of the caption is kept).
         inline = self._END_INLINE.get(tag)
         if inline is not None and inline(self, tag):
             return
@@ -1571,10 +1586,19 @@ class _DTLParser(HTMLParser):
 
     def _inline_end_hp(self, tag):
         # Closing an inline <hp>/<rp> banks its emphasised run and keeps the
-        # enclosing text element open (it is not a block child).
+        # enclosing text element open (it is not a block child). Once the phrase
+        # is closed, ``_runs`` is still set but ``_hp`` is None; a further end
+        # tag is consumed as a no-op. Returning False would fall through and
+        # flush the enclosing element.
+        # A field or choice never opens a run (see _inline_start_hp), so ``_runs``
+        # is None here. Consume the end tag anyway: falling through would flush
+        # the element and drop the text after the phrase (#371).
+        if self._tag in _FIELD_TAGS or self._tag == "choice":
+            return True
         if self._runs is None:
             return False
-        self._end_hp()
+        if self._hp is not None:
+            self._end_hp()
         return True
 
     def _inline_end_assignl(self, tag):
@@ -4608,12 +4632,14 @@ class _DTLParser(HTMLParser):
             sf["inputcol"] = base                 # selection input field (attr byte)
             sf["numcol"] = base + 1 + ew + 2      # input field + gap
             sf["desccol"] = sf["numcol"] + 4      # "N." + gap
-        # UNAVAIL: the choice is shown but can't be selected. 3270 has intensity
-        # (normal / intensified-high / non-display) but no *sub-normal* dim level,
-        # so it's de-emphasised by dropping the number from the usual high to
-        # normal intensity (dimmer on mono too) and, on a colour terminal, the CUA
-        # "unavailable" blue.
-        unavail = _bool_attr(a, "unavail")
+        # UNAVAIL: the choice is shown but can't be selected. A bare attribute is
+        # unconditional; UNAVAIL=var greys it when the dialog variable is true
+        # (empty or 0 leaves it selectable) — the same resolution as <pdc unavail>.
+        # 3270 has intensity (normal / intensified-high / non-display) but no
+        # *sub-normal* dim level, so it's de-emphasised by dropping the number
+        # from the usual high to normal intensity (dimmer on mono too) and, on a
+        # colour terminal, the CUA "unavailable" blue.
+        unavail = "unavail" in a and self._var_truthy(a.get("unavail"))
         # An explicit COLOR (the choice's, else the <selfld>'s) colours the whole
         # row; otherwise each part takes its CUA role colour — as on real ISPF the
         # number, keyword, and description are white, turquoise, and green.

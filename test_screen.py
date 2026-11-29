@@ -143,6 +143,35 @@ def test_text_detectable_flag_sets_the_attribute():
     assert detect[5:] == plain[5:]
 
 
+def test_field_terminator_at_last_cell_wraps_to_address_zero():
+    # Field(23, 60, 19): the attribute is at col 60 and the 19 data cells fill
+    # cols 61..79, the bottom-right cell of a 24x80 screen. The protected
+    # terminator is the next cell. The buffer is circular, so that is address 0,
+    # not linear 1920 — a real terminal rejects "SBA address 1920 > maximum 1919"
+    # and drops the session (#367).
+    data = Screen(items=[Field(23, 60, 19)]).render()
+    sbas = [i for i, b in enumerate(data) if b == server.SBA]
+    assert data[sbas[-1] + 1:sbas[-1] + 3] == server.encode_pack_addr(0, 0)
+
+
+def test_field_terminator_wraps_on_the_alternate_screen():
+    # Same boundary on a model-3 (32x80) screen: the last cell is 2559, so a
+    # field that fills it wraps its terminator to address 0, not 2560.
+    data = Screen(items=[Field(31, 60, 19)], width=80, depth=32).render()
+    sbas = [i for i, b in enumerate(data) if b == server.SBA]
+    assert data[sbas[-1] + 1:sbas[-1] + 3] == server.encode_pack_addr(0, 0)
+
+
+def test_field_cursor_on_last_cell_wraps_to_address_zero():
+    # The attribute occupies the last cell, so the IC that marks the first data
+    # cell is at address 0, not 1920.
+    data = Screen(items=[Field(23, 79, 1, cursor=True)]).render()
+    assert data.endswith(
+        bytes([server.SBA]) + server.encode_pack_addr(0, 0)
+        + bytes([server.IC, server.IAC, server.EOR])
+    )
+
+
 def test_plain_field_and_text_render_unchanged():
     # The detectable/designator defaults must not perturb ordinary items.
     assert _render(Field(row=1, col=2, length=4, default="XY")) == \
