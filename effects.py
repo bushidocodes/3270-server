@@ -17,7 +17,12 @@ Alternate on a model 3/4/5 alternate size, or a normal Erase/Write on model 2.
 :func:`addressable_canvas` is that size for a panel whose WIDTH/DEPTH is FIT:
 the Query usable area when it fits in 12-bit addressing, otherwise the
 type-string geometry (#348). Bundled panels stay on the 24x80 default space.
+
+``frame_window`` centers a ``WINDOW=YES`` panel in a :func:`box` and puts
+``WINTITLE`` on the top edge, so the session can paint it with one partial
+Write over the screen already up (#410).
 """
+import dataclasses
 import logging
 
 from ds3270 import MAX_ADDRESSABLE_CELLS
@@ -392,3 +397,179 @@ def page_flip(screen, model=None, *, color=False, session=None, bgcolor=None):
     rows, cols, alternate = _flip_geometry(model)
     screen.width, screen.depth, screen.alternate = cols, rows, alternate
     return screen.render(color=color, session=session, bgcolor=bgcolor)
+
+
+def _span(item):
+    """``(row, first_col, last_col)`` occupied by ``item``, or None.
+
+    ``first_col`` is the field-attribute column. ``last_col`` is the last
+    cell the item paints: the last glyph, the last character, or a field's
+    protected terminator.
+    """
+    row = getattr(item, "row", None)
+    col = getattr(item, "col", None)
+    if row is None or col is None:
+        return None
+    codes = getattr(item, "codes", None)
+    if codes is not None:
+        return row, col, col + len(codes)
+    text = getattr(item, "text", None)
+    if text is not None:
+        extra = len(getattr(item, "designator", None) or "")
+        return row, col, col + len(text) + extra
+    length = getattr(item, "length", None)
+    if length is not None:
+        end = col + length
+        if getattr(item, "terminator", False):
+            end += 1
+        return row, col, end
+    return row, col, col
+
+
+def _moved(item, drow, dcol, rows, cols):
+    """The item shifted by ``(drow, dcol)``, or None if it leaves the canvas."""
+    if getattr(item, "row", None) is None or getattr(item, "col", None) is None:
+        return item
+    row = item.row + drow
+    col = item.col + dcol
+    if not (0 <= row < rows and 0 <= col < cols):
+        return None
+    if drow == 0 and dcol == 0:
+        return item
+    try:
+        return dataclasses.replace(item, row=row, col=col)
+    except TypeError:
+        return item
+
+
+def _title_on_edge(row, box_col, box_w, title):
+    """``WINTITLE`` centered on the top edge, between the two corners.
+
+    The attribute byte is a gap in the rule; the label is a space, the
+    title, and a space. None when the edge has no room for it.
+    """
+    title = " ".join((title or "").split())
+    if not title:
+        return None
+    label = " " + title + " "
+    # Glyph columns run box_col+1 .. box_col+box_w. The corners are the ends.
+    avail_left = box_col + 2
+    avail = box_w - 2
+    need = 1 + len(label)
+    if need > avail:
+        room = avail - 1
+        if room < 1:
+            return None
+        label = label[:room]
+        need = 1 + len(label)
+    start = avail_left + (avail - need) // 2
+    return Text(row, start, label, DisplayIntensity.HIGH)
+
+
+def _shift_maps(screen, drow, dcol):
+    """Keep cursor and point-and-shoot maps on the shifted items."""
+    if not drow and not dcol:
+        return
+    for choice in screen.action_bar:
+        if "row" in choice:
+            choice["row"] += drow
+        if "col" in choice:
+            choice["col"] += dcol
+    if screen.selection_rows:
+        screen.selection_rows = {
+            row + drow: value for row, value in screen.selection_rows.items()
+        }
+    if screen.ps_rows:
+        screen.ps_rows = {
+            row + drow: value for row, value in screen.ps_rows.items()
+        }
+    if screen.cursor_at is not None:
+        screen.cursor_at = (screen.cursor_at[0] + drow, screen.cursor_at[1] + dcol)
+
+
+def frame_window(screen, rows=None, cols=None):
+    """Center a ``WINDOW=YES`` panel in a GE box on a ``rows``×``cols`` space.
+
+    The border is :func:`box` (Graphic Escape corners and rules, not field
+    outlining). ``window_title`` is written on the top edge. Existing items
+    are shifted so they sit inside the box, and the screen's width and depth
+    become the presentation space so a partial Write addresses that buffer.
+    A second call does not move the frame again.
+
+    A screen that is not a window is returned untouched, so a bundled panel
+    keeps the bytes it rendered before. ``rows`` and ``cols`` default to the
+    screen's own size. Pass the space the pop-up covers — the menu's 24×80,
+    or :func:`addressable_canvas` when that screen is already the alternate
+    canvas. This does not erase: the caller sends ``screen.items`` with
+    ``render_partial``, which leaves the surrounding panel on the glass.
+    """
+    if not getattr(screen, "window", False) or getattr(screen, "_window_framed", False):
+        return screen
+    rows = screen.depth if rows is None else rows
+    cols = screen.width if cols is None else cols
+    if rows < 2 or cols < 3:
+        return screen
+
+    spans = [span for span in (_span(item) for item in screen.items) if span]
+    title = " ".join((getattr(screen, "window_title", None) or "").split())
+    if spans:
+        r0 = min(span[0] for span in spans)
+        r1 = max(span[0] for span in spans)
+        c0 = min(span[1] for span in spans)
+        c1 = max(span[2] for span in spans)
+        content_h = r1 - r0 + 1
+        content_w = c1 - c0 + 1
+    else:
+        r0 = c0 = 0
+        content_h, content_w = 1, 1
+
+    # +3: left glyph, the content, and the right edge's attribute cell, which
+    # must not land on the last content column. A title needs len+7, the
+    # same minimum the group-box edge uses.
+    box_w = max(content_w + 3, (len(title) + 7) if title else 0, 4)
+    box_h = max(content_h + 2, 3)
+    if box_w + 1 > cols:
+        box_w = cols - 1
+    if box_h > rows:
+        box_h = rows
+    if box_w < 2 or box_h < 2:
+        return screen
+
+    foot = box_w + 1
+    box_col = max(0, (cols - foot) // 2)
+    if box_col + foot > cols:
+        box_col = max(0, cols - foot)
+    box_row = max(0, (rows - box_h) // 2)
+    if spans:
+        drow = (box_row + 1) - r0
+        dcol = (box_col + 2) - c0
+    else:
+        drow = dcol = 0
+
+    shifted = []
+    command = screen.command_field
+    screen.command_field = None
+    for item in screen.items:
+        new = _moved(item, drow, dcol, rows, cols)
+        if new is None:
+            continue
+        if command is item:
+            screen.command_field = new
+        shifted.append(new)
+    _shift_maps(screen, drow, dcol)
+
+    fills = []
+    if box_h > 2 and box_w > 2:
+        # Spaces under the interior. Painted before the border, so the
+        # vertical rules replace the cells on the edge and the content
+        # replaces the cells it occupies. The run stops before the right glyph.
+        blank = " " * (box_w - 2)
+        for row in range(box_row + 1, box_row + box_h - 1):
+            fills.append(Text(row, box_col + 1, blank))
+    border = box(box_row, box_col, box_w, box_h, role="rule")
+    heading = _title_on_edge(box_row, box_col, box_w, title)
+    screen.items = fills + border + shifted + ([heading] if heading else [])
+    screen.width = cols
+    screen.depth = rows
+    screen._window_framed = True
+    return screen

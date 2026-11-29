@@ -1061,12 +1061,13 @@ class Screen:
     # own NAME) and `keylist` (the actual bindings): this is just the referenced list
     # name a dialog would ISPEXEC KEYLIST on. Pure metadata: not rendered.
     keylist_ref: Optional[str] = None
-    # Pop-up window panel (DTL <panel WINDOW=YES>): the panel is meant to be shown
-    # in an ISPF ADDPOP/REMPOP window rather than full-screen. Metadata only — the
-    # server may frame it, but it does not change the rendered field stream here.
+    # Pop-up window panel (DTL <panel WINDOW=YES>): shown in an ISPF ADDPOP
+    # window rather than as a full-screen erase. Recorded at load. The session
+    # frames it with a GE box when it is shown (effects.frame_window, #410);
+    # the load itself does not add items.
     window: bool = False
     # The pop-up window's title text (DTL <panel/help WINTITLE=...>), or None.
-    # Metadata only: not rendered.
+    # Drawn on the top edge of the frame when the window is shown, not at load.
     window_title: Optional[str] = None
     # The field the cursor should start in (DTL <panel CURSOR=field-name>), or None.
     # Recorded as metadata; the actual IC placement is done on the matching Field

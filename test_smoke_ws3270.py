@@ -1649,6 +1649,52 @@ def test_s3270_fit_panel_on_model_2_is_erase_write():
     assert "< EraseWrite(reset,restore,resetMDT)" in trace, trace[-2000:]
 
 
+def test_s3270_popup_overlays_the_menu_and_pf3_dismisses():
+    """POPUP paints a GE box and WINTITLE over the menu, the field takes
+    input, and PF3 returns to the menu.
+
+    The menu title is still on the glass beside the box: the pop-up is one
+    Write, not an erase. Typing lands in the field. PF3 is the existing EXIT
+    path, and the menu repaint removes the box. One round trip, no animation
+    delay. Skipped when no s3270/ws3270 is installed.
+    """
+    _require_emulator()
+    port = _serve_one_client()
+    out, trace = _drive_traced(port, [
+        "Wait(15,InputField)",
+        "String(IBMUSER)", "Tab()", "String(SYS1)", "Enter()",
+        "Wait(15,Output)",
+        "String(POPUP)", "Enter()",
+        "Wait(10,InputField)",
+        "Ascii()",
+        "String(HELLO)",
+        "Ascii()",
+        "PF(3)",
+        "Wait(10,Output)",
+        "Ascii()",
+        "Quit()",
+    ])
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+    assert "Data stream error" not in trace
+
+    results = _action_results(out)
+    screens = [text for text, _status, outcome in results if text]
+    overlay = next(text for text in screens if "Pop-Up" in text)
+    assert "ISPF Primary Option Menu" in overlay, overlay
+    assert "HELLO" in overlay or any("HELLO" in text for text in screens), screens
+    assert ("┌" in overlay) or ("─" in overlay) or ("-" * 8 in overlay), overlay
+    menu = screens[-1]
+    assert "ISPF Primary Option Menu" in menu, menu
+    assert "Pop-Up" not in menu
+
+    # The GE rules belong to a plain Write, after the menu's Erase/Write.
+    # That Write does not erase, which is why the menu title is still visible.
+    graphic = trace.find("GraphicEscape")
+    write_at = trace.rfind("< Write(", 0, graphic)
+    erase_at = trace.rfind("< EraseWrite(", 0, graphic)
+    assert graphic != -1 and write_at != -1 and write_at > erase_at, trace[-2000:]
+
+
 def test_s3270_oversize_fit_panel_keeps_the_type_string_canvas():
     """An -oversize usable area past the cap does not crash the render.
 

@@ -1,0 +1,19 @@
+<!DOCTYPE DM SYSTEM>
+<!-- WINDOW=YES pop-up. Type POPUP on the ISPF option line (the bundled menu
+     is unchanged; the session recognises the command). The session paints
+     this panel as one partial Write over the menu: a Graphic Escape box with
+     WINTITLE on the top edge, centered on the 24x80 menu. The reply field is
+     inside the box. Enter accepts it; PF3 cancels. TITLINE is off so the
+     only title is the one on the border. OUTLINE is not set — the frame is
+     the GE box, not field outlining. -->
+<panel name="popup" window="yes" wintitle="Pop-Up" width="40" depth="8"
+       cursor="reply" titline="no">
+  <area>
+    <info>Enter a reply. PF3 cancels.</info>
+    <dtafld datavar="reply" entwidth="8">Reply</dtafld>
+  </area>
+  <keyl name="POPKEYS">
+    <keyi key="PF3" cmd="EXIT">Cancel</keyi>
+    <keyi key="PF15" cmd="EXIT">Cancel</keyi>
+  </keyl>
+</panel>
