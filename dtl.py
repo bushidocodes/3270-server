@@ -600,8 +600,8 @@ class _DTLParser(HTMLParser):
         # Inline/annotating tags (<hp>/<ps>/<scrfld>/…) and non-rendering
         # directive blocks dispatch BEFORE the implicit flush below: they do not
         # close the open content element. A handler returns True when it consumed
-        # the tag (an <hp>/<rp> outside a text element declines and falls through
-        # to the ordinary block handling).
+        # the tag (an <hp>/<rp> outside a text, divider, field, or choice element
+        # declines and falls through to the ordinary block handling).
         inline = self._START_INLINE.get(tag)
         if inline is not None and inline(self, tag, a):
             return
@@ -639,6 +639,13 @@ class _DTLParser(HTMLParser):
         # (reference phrase — a hypertext link to another help panel) is the same
         # kind of inline emphasis; with no explicit emphasis it renders underlined,
         # the CUA point-and-shoot link style.
+        # A field or choice caption may contain <hp>/<rp> too. Emphasis runs are
+        # only implemented for text and divider elements, so consume the tag
+        # without opening a run: the phrase text keeps accumulating into the
+        # caption instead of the implicit flush emitting the element early
+        # and discarding the rest (#371).
+        if self._tag in _FIELD_TAGS or self._tag == "choice":
+            return True
         if not (self._tag in _TEXT_TAGS or self._tag == "divider"):
             return False
         self._begin_hp(a)
@@ -1550,7 +1557,8 @@ class _DTLParser(HTMLParser):
         # Inline/annotating end tags dispatch BEFORE the implicit flush below:
         # they must not close the enclosing content element. A handler returns
         # True when it consumed the tag (an </hp>/</rp> with no open runs
-        # declines and falls through to the ordinary block handling).
+        # declines and falls through, except inside a field or choice, where it
+        # is consumed so the rest of the caption is kept).
         inline = self._END_INLINE.get(tag)
         if inline is not None and inline(self, tag):
             return
@@ -1577,6 +1585,11 @@ class _DTLParser(HTMLParser):
         # is closed, ``_runs`` is still set but ``_hp`` is None; a further end
         # tag is consumed as a no-op. Returning False would fall through and
         # flush the enclosing element.
+        # A field or choice never opens a run (see _inline_start_hp), so ``_runs``
+        # is None here. Consume the end tag anyway: falling through would flush
+        # the element and drop the text after the phrase (#371).
+        if self._tag in _FIELD_TAGS or self._tag == "choice":
+            return True
         if self._runs is None:
             return False
         if self._hp is not None:
