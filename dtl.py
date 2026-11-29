@@ -1006,11 +1006,11 @@ class _DTLParser(HTMLParser):
         self._panel_cursor = a.get("cursor")
         # Window/key-list metadata (#125). KEYLIST names the panel's key-list;
         # WINDOW=YES marks it a pop-up; WINTITLE is the pop-up's title; CURSOR is
-        # the start field. None of these change the rendered field stream — they
-        # are recorded on the Screen so the server/dialog can act on them (frame a
-        # window, activate a key-list, …). Reached both directly and via
-        # <pandef>/<helpdef> inheritance (the setdefault above), so honouring them
-        # here covers both paths.
+        # the start field. The load records them and does not add items, so a
+        # panel that is not a window stays byte-identical. The session frames a
+        # WINDOW=YES panel when it shows it (effects.frame_window, #410).
+        # Reached both directly and via <pandef>/<helpdef> inheritance (the
+        # setdefault above), so honouring them here covers both paths.
         if "keylist" in a:
             self.screen.keylist_ref = a.get("keylist")
         if "window" in a:

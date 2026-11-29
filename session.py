@@ -40,7 +40,7 @@ from ds3270 import (
 )
 from screen import Color, Field, Highlight, Screen, Text, with_keyboard_restore
 from dtl import load_panel, load_message_member
-from effects import addressable_canvas, demo_frames
+from effects import addressable_canvas, demo_frames, frame_window
 
 
 # Credentials — keys are uppercase userids
@@ -61,6 +61,10 @@ _CREDENTIALS = {
 # they are also what redact_fields() masks, so a stale password address would leak
 # the password into the debug log.
 DEFAULT_COLS = 80
+# The ISPF menu's presentation space. A WINDOW=YES pop-up is framed onto this
+# buffer: it is the screen the menu left up. The model's alternate size
+# (addressable_canvas / page_flip) is a different buffer and would erase it.
+MENU_ROWS = 24
 LOGON_USERID_SF_COL = 15
 LOGON_USERID_ROW = 4
 LOGON_PASSWORD_SF_COL = 15
@@ -105,10 +109,26 @@ def _send_screen(transport, screen, color: bool = None, ctx: SessionContext = No
     its colour capability enables extended (colour/highlight) attributes; a
     caller that passed none gets the ambient thread-local shim, as before. An
     explicit ``color`` overrides the context's. A mono session leaves ``color``
-    false, so the bytes are unchanged."""
+    false, so the bytes are unchanged.
+
+    A ``WINDOW=YES`` panel is not an erase. It is framed into a GE box on the
+    menu's 24×80 space and sent as one partial Write, so the panel underneath
+    stays (#410). The keyboard is restored: the fields inside take input.
+    """
     if ctx is None:
         ctx = current_session()
-    data = screen.render(color=color, session=ctx)
+    if screen.window:
+        if not getattr(screen, "_window_framed", False):
+            frame_window(screen, rows=MENU_ROWS, cols=DEFAULT_COLS)
+        data = screen.render_partial(
+            screen.items,
+            cursor_at=screen.cursor_at,
+            color=color,
+            session=ctx,
+            keyboard_restore=True,
+        )
+    else:
+        data = screen.render(color=color, session=ctx)
     print("TX:", binascii.hexlify(data))
     transport.send(data)
 
@@ -318,6 +338,7 @@ def _library_members():
         "command": "TSO Command Shell",
         "dlgtest": "Dialog Test - Variables",
         "effects": "Effects demo",
+        "popup": "WINDOW=YES pop-up",
         "tabtest": "Dialog Test - Table Input",
         "memlist": "Library - Member List",
         "tsohelp": "Logon help",
@@ -953,6 +974,29 @@ def _messages():
     return _message_catalog
 
 
+def _show_popup(transport, ctx: SessionContext = None):
+    """Show the WINDOW=YES pop-up over the current screen and wait.
+
+    One partial Write: a GE box, ``WINTITLE`` on the top edge, the reply field
+    inside, keyboard restored. Enter returns the reply text. PF3/PF15 is the
+    keylist EXIT and cancels (None). Either way the caller repaints the menu,
+    which is what takes the pop-up down.
+    """
+    while True:
+        screen = load_panel("popup")
+        _send_screen(transport, screen, ctx=ctx)
+        result = transport.read_input()
+        if result is None:
+            return None
+        aid, fields, _cursor = result
+        aid_str = aid_to_string(aid)
+        if screen.command_for(aid_str) in _LEAVE_COMMANDS:
+            return None
+        if aid_str == "Enter":
+            _aid, named = screen.parse(aid, fields)
+            return (named.get("reply") or "").strip()
+
+
 def _show_effects(transport, ctx: SessionContext = None):
     """Play the effects demo and wait for PF3.
 
@@ -1109,6 +1153,12 @@ def run(transport, model=None, ctx: SessionContext = None):
                 # and this loop repaints the menu when it returns.
                 _show_effects(transport, ctx=ctx)
                 short_msg = None
+                continue
+            if option == "POPUP":
+                # A session command, like EFFECTS. The pop-up is a partial
+                # Write over this menu; the repaint below dismisses it.
+                reply = _show_popup(transport, ctx=ctx)
+                short_msg = f"REPLY {reply}" if reply else None
                 continue
 
             # A typed value is a menu selection, a command from the panel's

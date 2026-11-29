@@ -5088,8 +5088,9 @@ def test_ga_extend_fills_remaining_depth():
 
 
 def test_panel_records_window_and_keylist_metadata():
-    # #125: KEYLIST/WINDOW/WINTITLE/CURSOR are recorded on the Screen as metadata
-    # (they do not change the rendered field stream).
+    # #125: KEYLIST/WINDOW/WINTITLE/CURSOR are recorded on the Screen at load
+    # and do not change that load's field stream. Framing is effects.frame_window
+    # when the session shows the panel (#410).
     s = load_dtl(
         '<panel keylist="ISRLIST" window="yes" wintitle="Pop-Up" cursor="zcmd">'
         '<area><dtafld name="zcmd">Cmd</dtafld></area></panel>'
