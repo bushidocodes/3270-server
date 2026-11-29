@@ -21,6 +21,11 @@ type-string geometry (#348). Bundled panels stay on the 24x80 default space.
 ``frame_window`` centers a ``WINDOW=YES`` panel in a :func:`box` and puts
 ``WINTITLE`` on the top edge, so the session can paint it with one partial
 Write over the screen already up (#410).
+
+``attention_frames`` paints a message with the WCC alarm bit and a blink or
+reverse highlight. On a colour terminal it can append a two- or three-frame
+Modify Field pulse that changes the highlight and colour and does not rewrite
+the text (#412). With the pulse off, the alarm record stands alone.
 """
 import dataclasses
 import logging
@@ -30,6 +35,7 @@ from screen import (
     Color,
     DisplayIntensity,
     GraphicText,
+    Highlight,
     Line,
     Text,
 )
@@ -573,3 +579,66 @@ def frame_window(screen, rows=None, cols=None):
     screen.depth = rows
     screen._window_framed = True
     return screen
+
+
+def attention_frames(screen, item, *, alarm=True, highlight=Highlight.BLINK,
+                     color=False, session=None, bgcolor=None,
+                     partial=False, cursor_at=None, pulse=None, steps=2):
+    """Records that call attention to ``item``.
+
+    The first record paints the message — the whole ``screen``, or just
+    ``item`` when ``partial`` is set — and carries the WCC alarm bit when
+    ``alarm`` is set. An alarm also sets ``item.highlight`` to ``highlight``
+    (blink, or reverse). A quiet message is not highlighted and does not beep.
+
+    ``pulse`` appends two or three Modify Field frames (#406). They change
+    the highlight and, on a colour terminal, the colour, and they contain no
+    field data, so the message text stays. ``pulse`` defaults to on when
+    ``alarm`` and ``color`` are both set. Otherwise the result is that one
+    record: the alarm and the highlight are still there, and its WCC restores
+    the keyboard. :func:`session.play_frames` restores the keyboard on the
+    last frame when the pulse is played.
+    """
+    if pulse is None:
+        pulse = bool(alarm and color)
+    else:
+        pulse = bool(pulse) and bool(alarm)
+    if alarm:
+        screen.sound_alarm = True
+        if highlight is not None:
+            item.highlight = highlight
+        # A colour pulse has to put the original colour back. A message with
+        # none yet is painted red, the same as a logon error, so the last
+        # frame has a colour to restore.
+        if pulse and color and getattr(item, "color", None) is None:
+            item.color = Color.RED
+    else:
+        screen.sound_alarm = False
+    if not partial and item not in screen.items:
+        screen.add(item)
+
+    if partial:
+        first = screen.render_partial(
+            [item], cursor_at=cursor_at, color=color, session=session,
+            bgcolor=bgcolor, sound_alarm=bool(alarm))
+    else:
+        first = screen.render(color=color, session=session, bgcolor=bgcolor)
+    if not pulse:
+        return [first]
+    if steps not in (2, 3):
+        raise ValueError("attention pulse is 2 or 3 frames")
+
+    yellow = Color.YELLOW if color else None
+    white = Color.WHITE if color else None
+    rest = item.color if color else None
+    resting = item.highlight or Highlight.BLINK
+    phases = [(Highlight.REVERSE, yellow)]
+    if steps == 3:
+        phases.append((Highlight.BLINK, white))
+    phases.append((resting, rest))
+    frames = [first]
+    for hl, fg in phases:
+        frames.append(screen.render_modify(
+            [item], highlight=hl, color=fg, keyboard_restore=False,
+            sound_alarm=False, session=session, bgcolor=bgcolor))
+    return frames
