@@ -105,7 +105,7 @@ Lines 1-22 of 54     PF7=Up  PF8=Down  PF3=Exit
 python server.py
 ```
 
-The server listens on port 2323 by default (no root/administrator required, unlike port 23). `python server.py --help` lists the options: `--host`, `--port`, `--certfile`/`--keyfile`, and `--starttls` (each also settable via the `TN3270_HOST`, `TN3270_PORT`, `TN3270_CERTFILE`, `TN3270_KEYFILE`, `TN3270_STARTTLS` environment variables).
+The server listens on port 2323 by default (no root/administrator required, unlike port 23). `python server.py --help` lists the options: `--host`, `--port`, `--certfile`/`--keyfile`, `--starttls`, and `--verbose` (each also settable via the `TN3270_HOST`, `TN3270_PORT`, `TN3270_CERTFILE`, `TN3270_KEYFILE`, `TN3270_STARTTLS`, and `TN3270_VERBOSE` environment variables). Without `--verbose` the server logs connection lifecycle at INFO and keeps hex dumps of each record off; `--verbose` turns those dumps on (DEBUG).
 
 ### Run over TLS (secure 3270)
 
