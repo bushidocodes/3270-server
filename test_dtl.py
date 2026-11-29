@@ -521,6 +521,46 @@ def test_stray_or_nested_hp_end_tag_does_not_abort_panel_load():
     ]
 
 
+def test_hp_rp_inside_field_or_choice_keeps_the_phrase_text():
+    # #371: an <hp> or <rp> inside <dtafld>, <cmdarea>, or <choice> text used to
+    # flush the element at the tag, so the emphasised phrase and everything
+    # after it disappeared. Emphasis runs are not applied on these elements;
+    # the phrase stays in the captured text, and the panel renders like the
+    # same markup with the tags removed. Covers a nested <dtafldd> prompt and
+    # the reported omitted-end-tag form.
+    cases = [
+        ('<panel name=x>T<dtafld datavar=A entwidth=8>'
+         'Enter <hp>user id</hp> here',
+         '<panel name=x>T<dtafld datavar=A entwidth=8>'
+         'Enter user id here'),
+        ('<panel><dtafld datavar="A" entwidth="8">'
+         'See <rp help="guide">the guide</rp> now</dtafld></panel>',
+         '<panel><dtafld datavar="A" entwidth="8">'
+         'See the guide now</dtafld></panel>'),
+        ('<panel><dtafld datavar="A" entwidth="8">'
+         '<dtafldd>Enter <hp color="red">user id</hp> here</dtafldd>'
+         '</dtafld></panel>',
+         '<panel><dtafld datavar="A" entwidth="8">'
+         '<dtafldd>Enter user id here</dtafldd></dtafld></panel>'),
+        ('<panel><cmdarea entwidth="8">'
+         'Option <hp>===></hp></cmdarea></panel>',
+         '<panel><cmdarea entwidth="8">Option ===></cmdarea></panel>'),
+        ('<panel><cmdarea entwidth="8">'
+         'Option <rp>===></rp> now</cmdarea></panel>',
+         '<panel><cmdarea entwidth="8">Option ===> now</cmdarea></panel>'),
+        ('<panel><selfld type="menu">'
+         '<choice>Alpha <hp>Beta</hp> Gamma</choice></selfld></panel>',
+         '<panel><selfld type="menu">'
+         '<choice>Alpha Beta Gamma</choice></selfld></panel>'),
+        ('<panel><selfld type="menu">'
+         '<choice>Alpha <rp>Beta</rp> Gamma</choice></selfld></panel>',
+         '<panel><selfld type="menu">'
+         '<choice>Alpha Beta Gamma</choice></selfld></panel>'),
+    ]
+    for marked, plain in cases:
+        assert load_dtl(marked).render() == load_dtl(plain).render(), marked
+
+
 def test_dtafld_emits_prompt_then_field():
     s = load_dtl(
         '<panel><dtafld datavar="userid" '
