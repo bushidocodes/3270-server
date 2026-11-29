@@ -197,11 +197,56 @@ def test_login_round_trip_over_tn3270e(e_session):
     assert "Dialog Test - Variables" in dlg.decode("cp037", errors="replace")
 
 
+def _query_reply_e(cols=80, rows=24):
+    """A minimal inbound Query Reply (usable area only), framed as TN3270E data."""
+    body = bytes([0x88, 0x00, 0x0A, 0x81, 0x81, 0x00, 0x00,
+                  (cols >> 8) & 0xFF, cols & 0xFF,
+                  (rows >> 8) & 0xFF, rows & 0xFF])
+    return HEADER + body + bytes([IAC, EOR])
+
+
+def _expected_query_record():
+    """The outbound Read Partition Query List, with its TN3270E header."""
+    return HEADER + server._iac_escape(server.read_partition_query_list())
+
+
 def test_tn3270e_dynamic_device_type(e_session):
-    # IBM-DYNAMIC has no model in its name; the session still negotiates and runs.
+    # IBM-DYNAMIC has no model in its name, so the server asks with a Read
+    # Partition Query. Once the client answers, the session still reaches logon.
     leftover, device_is = _negotiate_e(e_session, devtype=b"IBM-DYNAMIC")
-    logon = _read_record(e_session, leftover)
-    assert device_is and logon[:5] == HEADER and logon[5] == ERASE_WRITE
+    query = _read_record(e_session, leftover)
+    assert device_is
+    assert query == _expected_query_record()
+    e_session.sendall(_query_reply_e())
+    logon = _read_record(e_session)
+    assert logon[:5] == HEADER and logon[5] == ERASE_WRITE
+
+
+def test_tn3270e_extended_silence_still_reaches_logon(e_session, monkeypatch):
+    """A TN3270E ``-E`` client that ignores the Query still gets the logon
+    panel. The wait is the Query timeout, not the 60s negotiation timeout."""
+    monkeypatch.setattr(server, "QUERY_REPLY_TIMEOUT", 0.3)
+    leftover, _ = _negotiate_e(e_session, devtype=b"IBM-3278-2-E")
+    started = time.time()
+    query = _read_record(e_session, leftover)
+    assert query == _expected_query_record()
+    logon = _read_record(e_session)
+    assert logon[:5] == HEADER and logon[5] == ERASE_WRITE
+    assert "TSO/E LOGON" in logon.decode("cp037", errors="replace")
+    assert time.time() - started < 1.5
+
+
+def test_bind_image_precedes_query_on_extended_tn3270e(e_session):
+    """BIND-IMAGE is sent before any 3270-DATA. The Query is 3270-DATA, so it
+    follows the BIND; the logon panel follows the client's reply."""
+    leftover, _ = _negotiate_e(e_session, devtype=b"IBM-3278-2-E", bind_image=True)
+    bind = _read_record(e_session, leftover)
+    assert bind[0] == E_DT_BIND_IMAGE
+    query = _read_record(e_session)
+    assert query == _expected_query_record()
+    e_session.sendall(_query_reply_e())
+    logon = _read_record(e_session)
+    assert logon[0] == 0x00 and logon[5] == ERASE_WRITE
 
 
 # ── the RESPONSES function ───────────────────────────────────────────────────

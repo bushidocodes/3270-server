@@ -3,7 +3,8 @@
 A host learns a terminal's true geometry and capabilities by sending a Read
 Partition (Query) structured field; the terminal answers (inbound AID 0x88)
 with Query Reply fields. :func:`server.query_terminal` drives that exchange for
-extended (``-E``) terminals and folds the reply into the negotiated
+extended (``-E``) and ``IBM-DYNAMIC`` terminals — basic TN3270 and TN3270E —
+and folds the reply into the negotiated
 :class:`server.TerminalModel`. These tests cover the outbound query bytes, the
 reply parser, the ``query_terminal`` reconciliation over a socket pair, and the
 full session start (negotiate → query → logon) through ``handle_client``.
@@ -462,15 +463,13 @@ def test_query_terminal_skips_base_terminal():
         cli.close()
 
 
-def test_query_terminal_skips_tn3270e_terminal():
-    """A TN3270E terminal is never queried: the DEVICE-TYPE sub-negotiation
-    already identified it, and real TN3270E emulators (ws3270) don't answer a
-    Read Partition Query — so sending one would only stall the session. No bytes
-    are sent and the model is returned unchanged."""
+def test_query_terminal_skips_tn3270e_base_terminal():
+    """A TN3270E terminal that is neither ``-E`` nor IBM-DYNAMIC is not queried.
+    Sending a Query there would only delay the first screen: a base terminal
+    does not answer."""
     srv, cli = socket.socketpair()
     try:
-        base = server.parse_terminal_type("IBM-3278-2-E")   # extended
-        model = server.replace(base, tn3270e=True)          # ...but over TN3270E
+        model = replace(server.parse_terminal_type("IBM-3278-2"), tn3270e=True)
         out = server.query_terminal(srv, model)
         assert out is model
         cli.settimeout(0.2)
@@ -481,6 +480,119 @@ def test_query_terminal_skips_tn3270e_terminal():
     finally:
         srv.close()
         cli.close()
+
+
+def _exchange_tn3270e_query(model, reply, wait=5):
+    """Run :func:`server.query_terminal` over a TN3270E-framed socket pair.
+
+    ``reply`` is the 3270 payload (AID + structured fields) the client sends
+    back, or ``None`` to stay silent. Returns ``(model, wire)`` — ``wire`` is
+    exactly what the client received, header included."""
+    srv, cli = socket.socketpair()
+    stream = server.TN3270EStream(srv)
+    result = {}
+
+    def run():
+        result["model"] = server.query_terminal(stream, model)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    wire = b""
+    try:
+        cli.settimeout(wait)
+        wire = cli.recv(256)
+        if reply is not None:
+            # 5-byte 3270-DATA header, then the reply, then IAC EOR. No byte
+            # here is 0xFF, so the header needs no IAC escaping.
+            cli.sendall(bytes(5) + reply + bytes([IAC, EOR]))
+        t.join(timeout=wait)
+    finally:
+        srv.close()
+        cli.close()
+    assert not t.is_alive(), "query_terminal did not return"
+    return result["model"], wire
+
+
+def _assert_query_list_sent(wire):
+    """The outbound record is a TN3270E 3270-DATA header plus the Query List."""
+    assert wire == (bytes(5) + _iac_escape(read_partition_query_list())
+                    + bytes([IAC, EOR]))
+
+
+def test_query_terminal_folds_tn3270e_reply():
+    """A TN3270E ``-E`` terminal is queried, and the reply is folded in: usable
+    area, colour, highlighting, Graphic Escape, and character sets."""
+    model = replace(server.parse_terminal_type("IBM-3279-2-E"), tn3270e=True)
+    reply = (bytes([server.AID_SF]) + _usable_area(80, 32)
+             + _qr(server.QR_COLOR) + _qr(server.QR_HIGHLIGHT) + _charsets())
+    out, wire = _exchange_tn3270e_query(model, reply)
+    _assert_query_list_sent(wire)
+    assert (out.alt_cols, out.alt_rows) == (80, 32)
+    assert out.color is True
+    assert server.QR_USABLE_AREA in out.query_caps
+    assert server.QR_COLOR in out.query_caps
+    assert server.QR_HIGHLIGHT in out.query_caps
+    assert server.QR_CHARSETS in out.query_caps
+    assert out.graphic_escape is True
+    assert out.base_cgcsgid == 0x02B90025
+    assert (0x01, 0x00, 0xF1, 0x03C30136) in out.char_sets
+
+
+def test_query_terminal_tn3270e_reply_without_color_is_mono():
+    """Colour advertised only by the type string is a guess. A TN3270E reply
+    that does not report Colour leaves the terminal mono; highlighting still
+    folds in from the reply."""
+    model = replace(server.parse_terminal_type("IBM-3279-2-E"), tn3270e=True)
+    assert model.color is True
+    reply = _reply_record(cols=80, rows=24, color=False, highlight=True)
+    out, wire = _exchange_tn3270e_query(model, reply)
+    _assert_query_list_sent(wire)
+    assert out.color is False
+    assert server.QR_COLOR not in out.query_caps
+    assert server.QR_HIGHLIGHT in out.query_caps
+    assert (out.alt_cols, out.alt_rows) == (80, 24)
+
+
+def test_query_terminal_tn3270e_silence_leaves_model_unchanged(monkeypatch):
+    """A silent TN3270E ``-E`` client is still queried, but only for
+    ``QUERY_REPLY_TIMEOUT``. The model is returned unchanged so the session
+    can continue on the type-string guess."""
+    assert server.QUERY_REPLY_TIMEOUT == 2.0
+    monkeypatch.setattr(server, "QUERY_REPLY_TIMEOUT", 0.25)
+    model = replace(server.parse_terminal_type("IBM-3278-2-E"), tn3270e=True)
+    out, wire = _exchange_tn3270e_query(model, reply=None, wait=2)
+    _assert_query_list_sent(wire)
+    assert out is model
+    assert not out.query_caps
+    assert out.graphic_escape is False
+    assert out.color is True          # the -E type-string guess survives silence
+
+
+def test_query_terminal_tn3270e_dynamic_folds_usable_area():
+    """IBM-DYNAMIC carries no size. The Query Reply's usable area becomes the
+    alternate size when it fits in 12-bit addressing (#348)."""
+    model = replace(server.parse_terminal_type("IBM-DYNAMIC"), tn3270e=True)
+    assert model.extended is False
+    assert (model.alt_rows, model.alt_cols) == (24, 80)
+    reply = _reply_record(cols=80, rows=32)
+    out, wire = _exchange_tn3270e_query(model, reply)
+    _assert_query_list_sent(wire)
+    assert (out.alt_rows, out.alt_cols) == (32, 80)
+    assert server.QR_USABLE_AREA in out.query_caps
+    assert out.alt_rows * out.alt_cols <= server.MAX_ADDRESSABLE_CELLS
+
+
+def test_query_terminal_tn3270e_dynamic_clamps_oversize_usable_area():
+    """An IBM-DYNAMIC reply past the 12-bit cell cap is not folded in as the
+    screen size. The type-string geometry (24x80) stays, and the rest of the
+    reply — colour, the QCODE set — still lands on the model."""
+    model = replace(server.parse_terminal_type("IBM-DYNAMIC"), tn3270e=True)
+    reply = _reply_record(cols=132, rows=60)
+    out, _wire = _exchange_tn3270e_query(model, reply)
+    assert (out.alt_rows, out.alt_cols) == (24, 80)
+    assert out.alt_rows * out.alt_cols <= server.MAX_ADDRESSABLE_CELLS
+    assert out.color is True
+    assert server.QR_USABLE_AREA in out.query_caps
 
 
 def test_query_terminal_folds_in_reply():
