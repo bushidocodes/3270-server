@@ -1085,6 +1085,37 @@ def test_choice_unavail_is_dimmed_and_unselectable():
     assert all(_role_colour(it.color, it.role) is Color.BLUE for it in dimmed)
 
 
+def test_choice_unavail_variable_resolves_like_pdc():
+    # <choice unavail=varname> greys the choice when the dialog variable is
+    # true, the same way <pdc unavail=varname> does. A false value leaves it
+    # selectable at the usual high intensity. A bare <choice unavail> stays
+    # unconditionally unavailable (see the test above).
+    from screen import Color, _role_colour
+    src = (
+        '<panel><selfld type=menu>'
+        '<choice selchar="1" name="Ok" match="A">available'
+        '<choice selchar="2" name="No" match="B" unavail="myflag">disabled'
+        '</selfld></panel>'
+    )
+    on = load_dtl(src, MYFLAG="1")
+    assert "A" in on.selections and "B" not in on.selections
+    assert "B" not in on.selection_rows.values()
+    dimmed = [it for it in on.items if getattr(it, "role", None) == "unavail"]
+    assert len(dimmed) == 3                                     # num/name/desc of the row
+    assert all(_role_colour(it.color, it.role) is Color.BLUE for it in dimmed)
+    number = next(it for it in dimmed if it.text.strip() == "2")
+    assert number.intensity == DisplayIntensity.NORMAL
+
+    off = load_dtl(src, MYFLAG="0")
+    assert set(off.selections) == {"A", "B"}
+    assert "B" in off.selection_rows.values()
+    number = next(it for it in off.items
+                  if isinstance(it, Text) and it.text.strip() == "2")
+    assert number.intensity == DisplayIntensity.HIGH
+    assert number.role == "num"
+    assert not any(getattr(it, "role", None) == "unavail" for it in off.items)
+
+
 # ── <ps> point-and-shoot fields (#115) ───────────────────────────────────────
 
 def test_ps_records_point_and_shoot_rows_and_renders_text():
