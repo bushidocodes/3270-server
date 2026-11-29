@@ -6,8 +6,9 @@ import socket
 import threading
 import time
 
-IAC, EOR, DO, DONT, WILL, WONT, SB, SE = 0xFF, 0xEF, 0xFD, 0xFE, 0xFB, 0xFC, 0xFA, 0xF0
-BINARY, TERMINAL_TYPE, EOR_OPT = 0, 24, 25
+from tn3270_harness import negotiate
+
+IAC, EOR = 0xFF, 0xEF
 
 HOST, PORT = "127.0.0.1", 13271
 NUM_CLIENTS = 10
@@ -29,78 +30,6 @@ def recv_until_eor(sock, initial=b""):
             raise ConnectionError("Connection closed")
         buf.extend(chunk)
     return bytes(buf[:-2])
-
-
-def negotiate(sock):
-    """Minimal TN3270 negotiation: agree to BINARY + EOR + TERMINAL-TYPE.
-
-    Drains *all* of the server's Telnet option replies — including the ones it
-    sends after the essentials are agreed — and stops exactly at the start of
-    the 3270 data stream (the first non-IAC byte). This prevents leftover
-    negotiation bytes from sitting ahead of the first screen.
-
-    Returns any screen bytes read in the same recv() as the trailing
-    negotiation, so the caller can prepend them:
-        data = recv_until_eor(sock, negotiate(sock))
-
-    Replies to options are sent only until the essentials are agreed; trailing
-    confirmations are then drained silently, so no extra option replies reach
-    the server's input stream after negotiation completes.
-    """
-    sock.sendall(bytes([
-        IAC, WILL, BINARY,
-        IAC, DO,   BINARY,
-        IAC, WILL, EOR_OPT,
-        IAC, DO,   EOR_OPT,
-        IAC, DO,   TERMINAL_TYPE,
-    ]))
-
-    buf = bytearray()
-    got_binary = got_eor = got_term = False
-    deadline = time.time() + TIMEOUT
-
-    while True:
-        # Consume every complete Telnet command at the front of the buffer.
-        while buf and buf[0] == IAC:
-            if len(buf) < 2:
-                break  # partial command; need more bytes
-            cmd = buf[1]
-            if cmd in (DO, DONT, WILL, WONT):
-                if len(buf) < 3:
-                    break
-                opt = buf[2]
-                if not (got_binary and got_eor and got_term):
-                    reply = {DO: WILL, DONT: WONT, WILL: DO, WONT: DONT}[cmd]
-                    if opt == 40:  # refuse TN3270E → exercise the basic TN3270 path
-                        reply = {DO: WONT, WILL: DONT}.get(cmd, reply)
-                    sock.sendall(bytes([IAC, reply, opt]))
-                if opt == BINARY and cmd in (DO, WILL):
-                    got_binary = True
-                if opt == EOR_OPT and cmd in (DO, WILL):
-                    got_eor = True
-                del buf[:3]
-            elif cmd == SB:
-                se = buf.find(bytes([IAC, SE]), 2)
-                if se == -1:
-                    break  # incomplete subnegotiation
-                if len(buf) >= 4 and buf[2] == TERMINAL_TYPE and buf[3] == 1:
-                    # SEND request → reply with our terminal type (IS)
-                    sock.sendall(bytes([IAC, SB, TERMINAL_TYPE, 0]) + b"IBM-3278-2" + bytes([IAC, SE]))
-                    got_term = True
-                del buf[:se + 2]
-            else:
-                del buf[:2]  # other two-byte command
-
-        # A non-IAC byte at the front means we've reached the 3270 data stream.
-        if buf and buf[0] != IAC:
-            return bytes(buf)
-
-        if time.time() > deadline:
-            raise TimeoutError("Negotiation timed out")
-        chunk = sock.recv(4096)
-        if not chunk:
-            raise ConnectionError("Closed during negotiation")
-        buf.extend(chunk)
 
 
 def build_aid(userid, password):
@@ -162,7 +91,7 @@ def run_client(client_id, results):
             sock.connect((HOST, PORT))
             steps.append("connected")
 
-            leftover = negotiate(sock)
+            leftover = negotiate(sock, timeout=TIMEOUT, initiate=True)
             steps.append("negotiated")
 
             data = recv_until_eor(sock, leftover)

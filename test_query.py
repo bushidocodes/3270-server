@@ -10,7 +10,6 @@ full session start (negotiate → query → logon) through ``handle_client``.
 """
 import socket
 import threading
-import time
 
 from dataclasses import replace
 
@@ -25,10 +24,11 @@ from server import (
     LPS_FLAG_EXTENDED, LPS_FLAG_CLEAR, LPS_FLAG_SKIP, LPS_TYPE1, LPS_TYPE3,
     XA_CHARSET, CS_BASE, QR_CHARSETS,
 )
+from tn3270_harness import negotiate
 
-IAC, EOR, SE = 0xFF, 0xEF, 0xF0
-DO, DONT, WILL, WONT, SB = 253, 254, 251, 252, 250
-BINARY, TERMINAL_TYPE, EOR_OPT = 0, 24, 25
+IAC, EOR = 0xFF, 0xEF
+DO = 253
+BINARY = 0
 ERASE_WRITE = 0xF5
 
 
@@ -619,55 +619,6 @@ def _read_record(sock, initial=b""):
     return bytes(buf[:-2])
 
 
-def _negotiate(sock, term=b"IBM-3278-2-E"):
-    """Answer the server's Telnet negotiation reporting ``term``; return any
-    bytes that arrived past the end of negotiation (the WSF query, typically)."""
-    buf = bytearray()
-    got_binary = got_eor = got_term = False
-    deadline = time.time() + 10
-    while True:
-        while buf and buf[0] == IAC:
-            if len(buf) < 2:
-                break
-            cmd = buf[1]
-            if cmd in (DO, DONT, WILL, WONT):
-                if len(buf) < 3:
-                    break
-                opt = buf[2]
-                if not (got_binary and got_eor and got_term):
-                    reply = {DO: WILL, DONT: WONT, WILL: DO, WONT: DONT}[cmd]
-                    if opt == 40:  # refuse TN3270E → exercise the basic TN3270 path
-                        reply = {DO: WONT, WILL: DONT}.get(cmd, reply)
-                    sock.sendall(bytes([IAC, reply, opt]))
-                if opt == BINARY and cmd in (DO, WILL):
-                    got_binary = True
-                if opt == EOR_OPT and cmd in (DO, WILL):
-                    got_eor = True
-                del buf[:3]
-            elif cmd == SB:
-                se = buf.find(bytes([IAC, SE]), 2)
-                if se == -1:
-                    break
-                if len(buf) >= 4 and buf[2] == TERMINAL_TYPE and buf[3] == 1:
-                    sock.sendall(bytes([IAC, SB, TERMINAL_TYPE, 0]) + term + bytes([IAC, SE]))
-                    got_term = True
-                del buf[:se + 2]
-            else:
-                del buf[:2]
-        # Return only once a non-IAC data byte (the WSF/screen stream) leads the
-        # buffer — i.e. every negotiation triplet, including the server's echoed
-        # responses, has been drained. Returning merely because the buffer went
-        # empty would leave those trailing triplets to pollute the next record.
-        if buf and buf[0] != IAC:
-            return bytes(buf)
-        if time.time() > deadline:
-            raise TimeoutError("negotiation timed out")
-        chunk = sock.recv(4096)
-        if not chunk:
-            raise ConnectionError("closed during negotiation")
-        buf.extend(chunk)
-
-
 def test_extended_client_query_then_logon():
     """A -E client negotiates, answers the Read Partition Query, and still lands
     on the logon panel — proving the query exchange is wired into the session
@@ -691,7 +642,7 @@ def test_extended_client_query_then_logon():
     sock.settimeout(10)
     sock.connect(("127.0.0.1", port))
     try:
-        leftover = _negotiate(sock, term=b"IBM-3278-2-E")
+        leftover = negotiate(sock, term=b"IBM-3278-2-E")
         wsf = _read_record(sock, leftover)             # the Read Partition Query List
         assert wsf == _iac_escape(read_partition_query_list())   # IAC EOR stripped
         sock.sendall(_reply_record(cols=80, rows=24) + bytes([IAC, EOR]))
