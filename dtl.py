@@ -4608,12 +4608,14 @@ class _DTLParser(HTMLParser):
             sf["inputcol"] = base                 # selection input field (attr byte)
             sf["numcol"] = base + 1 + ew + 2      # input field + gap
             sf["desccol"] = sf["numcol"] + 4      # "N." + gap
-        # UNAVAIL: the choice is shown but can't be selected. 3270 has intensity
-        # (normal / intensified-high / non-display) but no *sub-normal* dim level,
-        # so it's de-emphasised by dropping the number from the usual high to
-        # normal intensity (dimmer on mono too) and, on a colour terminal, the CUA
-        # "unavailable" blue.
-        unavail = _bool_attr(a, "unavail")
+        # UNAVAIL: the choice is shown but can't be selected. A bare attribute is
+        # unconditional; UNAVAIL=var greys it when the dialog variable is true
+        # (empty or 0 leaves it selectable) — the same resolution as <pdc unavail>.
+        # 3270 has intensity (normal / intensified-high / non-display) but no
+        # *sub-normal* dim level, so it's de-emphasised by dropping the number
+        # from the usual high to normal intensity (dimmer on mono too) and, on a
+        # colour terminal, the CUA "unavailable" blue.
+        unavail = "unavail" in a and self._var_truthy(a.get("unavail"))
         # An explicit COLOR (the choice's, else the <selfld>'s) colours the whole
         # row; otherwise each part takes its CUA role colour — as on real ISPF the
         # number, keyword, and description are white, turquoise, and green.
