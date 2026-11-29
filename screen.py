@@ -25,6 +25,7 @@ from ds3270 import (
     EOR,
     SBA,
     SF,
+    SA,
     IC,
     SessionContext,
     encode_pack_addr,
@@ -64,12 +65,12 @@ WRITE = 0xF1
 # terminals that negotiated the extended data stream; a mono terminal always
 # gets plain SF, so its data stream is byte-for-byte unchanged.
 SFE = 0x29
-# Set Attribute: sets one character attribute (a type/value pair) that applies to
-# the characters that follow it, *within* the current field — so a single field
-# can carry mixed colour/highlight (e.g. an emphasised keyword in a line of text)
-# without being split into separate fields. Only emitted on a colour render; a
-# mono render just concatenates the text, so it stays byte-for-byte unchanged.
-SA = 0x28
+# Set Attribute (ds3270.SA): sets one character attribute (a type/value pair) that
+# applies to the characters that follow it, *within* the current field — so a
+# single field can carry mixed colour/highlight (e.g. an emphasised keyword in a
+# line of text) without being split into separate fields. Only emitted on a colour
+# render; a mono render just concatenates the text, so it stays byte-for-byte
+# unchanged.
 XA_BASIC = 0xC0        # pair type: the all-character / basic field attribute
 XA_HIGHLIGHT = 0x41    # pair type: extended highlighting
 XA_FOREGROUND = 0x42   # pair type: foreground colour

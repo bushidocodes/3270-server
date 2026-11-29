@@ -11,7 +11,7 @@ actually perform at the seam, no more:
   in-place partial menu-message Write both leave through this one call.
 - ``read_input()`` — block for the next parsed AID reply as ``(aid, fields,
   cursor)``, or ``None`` on disconnect. Everything protocol-shaped lives behind
-  it: Telnet/TN3270E framing, the 3270 reply codec (server._parse_3270_reply),
+  it: Telnet/TN3270E framing, the 3270 reply codec (ds3270.parse_3270_reply),
   RESPONSES acknowledgements, and the SYSREQ/ATTN keys. A SYSREQ-session LOGOFF
   propagates out of it as the protocol layer's session-teardown exception,
   unwinding every nested panel loop at once — this module never catches it.
