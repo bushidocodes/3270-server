@@ -8,16 +8,14 @@ that was previously only verified by hand on the emulator.
 """
 import socket
 import threading
-import time
 
 import pytest
 
 import server
+from tn3270_harness import negotiate
 
 IAC, EOR = 0xFF, 0xEF
 SBA, SF = 0x11, 0x1D
-DO, DONT, WILL, WONT, SB, SE = 0xFD, 0xFE, 0xFB, 0xFC, 0xFA, 0xF0
-BINARY, TERMINAL_TYPE, EOR_OPT = 0, 24, 25
 ENTER, PF1, PF3 = 0x7D, 0xF1, 0xF3
 CURSOR_SELECT = 0x7E
 ERASE_WRITE = 0xF5
@@ -55,52 +53,6 @@ def _recv_screen(sock, initial=b""):
     return bytes(buf[:-2])
 
 
-def _negotiate(sock):
-    """Answer the server's Telnet negotiation and return any screen bytes that
-    arrived in the same recv() past the end of negotiation."""
-    buf = bytearray()
-    got_binary = got_eor = got_term = False
-    deadline = time.time() + 10
-    while True:
-        while buf and buf[0] == IAC:
-            if len(buf) < 2:
-                break
-            cmd = buf[1]
-            if cmd in (DO, DONT, WILL, WONT):
-                if len(buf) < 3:
-                    break
-                opt = buf[2]
-                if not (got_binary and got_eor and got_term):
-                    reply = {DO: WILL, DONT: WONT, WILL: DO, WONT: DONT}[cmd]
-                    if opt == 40:  # refuse TN3270E → exercise the basic TN3270 path
-                        reply = {DO: WONT, WILL: DONT}.get(cmd, reply)
-                    sock.sendall(bytes([IAC, reply, opt]))
-                if opt == BINARY and cmd in (DO, WILL):
-                    got_binary = True
-                if opt == EOR_OPT and cmd in (DO, WILL):
-                    got_eor = True
-                del buf[:3]
-            elif cmd == SB:
-                se = buf.find(bytes([IAC, SE]), 2)
-                if se == -1:
-                    break
-                if len(buf) >= 4 and buf[2] == TERMINAL_TYPE and buf[3] == 1:
-                    sock.sendall(bytes([IAC, SB, TERMINAL_TYPE, 0]) + b"IBM-3278-2"
-                                 + bytes([IAC, SE]))
-                    got_term = True
-                del buf[:se + 2]
-            else:
-                del buf[:2]
-        if buf and buf[0] != IAC:
-            return bytes(buf)
-        if time.time() > deadline:
-            raise TimeoutError("negotiation timed out")
-        chunk = sock.recv(4096)
-        if not chunk:
-            raise ConnectionError("closed during negotiation")
-        buf.extend(chunk)
-
-
 @pytest.fixture
 def session():
     """A connected, negotiated client talking to an in-process server. Yields
@@ -129,7 +81,7 @@ def session():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(10)
     sock.connect(("127.0.0.1", port))
-    logon = _recv_screen(sock, _negotiate(sock))
+    logon = _recv_screen(sock, negotiate(sock))
     try:
         yield sock, logon
     finally:
