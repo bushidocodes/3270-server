@@ -1,0 +1,722 @@
+"""Demoscene gallery: seven intros on the 3270 orders this server already sends.
+
+``intro_frames`` builds one intro as a list of rendered records for
+:func:`session.play_frames`. The target rate is :data:`TARGET_FPS` (10). A
+frame is a partial Write — RA fills, Graphic Escape, Set Attribute, or
+Modify Field — except the cuts, which are Erase/Write or Erase/Write
+Alternate. The same seed produces the same bytes. Colour terminals get the
+16-colour palette, and background colour (XA 0x45) when the terminal
+advertised it; everyone else gets the reverse-video fallback or, on a mono
+terminal, the same motion drawn with characters and no extended attributes.
+Model 2 stays on the 24x80 default space. A larger addressable canvas
+(model 4/5, or a Query usable area inside the 12-bit cap) is Erase/Write
+Alternate.
+
+The intros use the helpers in :mod:`effects` (box via the window frame and
+the split, bar, marquee, sprite, wipe, scroll, dissolve, page flip,
+attention, split view) plus Modify Field for the plasma.
+"""
+import random
+
+from ds3270 import DisplayIntensity
+from effects import (
+    addressable_canvas,
+    attention_frames,
+    bar,
+    dissolve,
+    frame_window,
+    marquee,
+    page_flip,
+    pane_text,
+    render_pane,
+    scroll,
+    split_view,
+    sprite,
+    wipe,
+)
+from screen import (
+    Color,
+    GraphicText,
+    ModifyField,
+    Screen,
+    Text,
+)
+
+# play_frames sleeps 1/TARGET_FPS between records. Ten a second keeps a
+# full-screen colour frame (a few kilobytes, less once plasma switches to
+# Modify Field) comfortable on an ordinary TN3270 link and smooth enough
+# for a 30 fps capture.
+TARGET_FPS = 10
+
+# Default length of each looping intro, in frames. The finale uses a
+# shorter clip of each. Boot and the finale size themselves.
+_FRAMES = {
+    "1": 40,
+    "2": 32,
+    "3": 36,
+    "4": 56,
+    "5": 36,
+}
+
+# (key, keyword, one-line title). Keys match panels/demo.dtl's choices.
+INTROS = (
+    ("1", "COPPER", "Copper bars"),
+    ("2", "PLASMA", "Plasma"),
+    ("3", "STARFIELD", "Starfield"),
+    ("4", "SCROLLER", "Big-text scroller"),
+    ("5", "FIRE", "Fire"),
+    ("6", "BOOT", "Mainframe boot"),
+    ("7", "FINALE", "Finale"),
+)
+
+_BY_KEY = {key: (name, title) for key, name, title in INTROS}
+_BY_NAME = {name: key for key, name, _title in INTROS}
+
+# One cycle, 64 steps, signed thousandths. Written out so a frame does not
+# depend on libm and is the same bytes everywhere.
+_SIN = (
+    0, 98, 195, 290, 383, 471, 556, 634,
+    707, 773, 831, 882, 924, 957, 981, 995,
+    1000, 995, 981, 957, 924, 882, 831, 773,
+    707, 634, 556, 471, 383, 290, 195, 98,
+    0, -98, -195, -290, -383, -471, -556, -634,
+    -707, -773, -831, -882, -924, -957, -981, -995,
+    -1000, -995, -981, -957, -924, -882, -831, -773,
+    -707, -634, -556, -471, -383, -290, -195, -98,
+)
+
+# Rainbow order for bars, the scroller, and the plasma palette. All sixteen
+# host colours show up across the gallery; these are the ones that read as
+# light on a dark glass.
+_RAINBOW = (
+    Color.RED, Color.ORANGE, Color.YELLOW, Color.PALE_GREEN,
+    Color.GREEN, Color.TURQUOISE, Color.PALE_TURQUOISE, Color.BLUE,
+    Color.DEEP_BLUE, Color.PURPLE, Color.PINK, Color.WHITE,
+)
+_PLASMA = (
+    Color.DEEP_BLUE, Color.BLUE, Color.PURPLE, Color.PINK,
+    Color.RED, Color.ORANGE, Color.YELLOW, Color.PALE_GREEN,
+    Color.GREEN, Color.TURQUOISE, Color.PALE_TURQUOISE, Color.TRUE_WHITE,
+)
+_FIRE = (
+    Color.BLACK, Color.RED, Color.RED, Color.ORANGE, Color.ORANGE,
+    Color.YELLOW, Color.YELLOW, Color.TRUE_WHITE, Color.WHITE,
+)
+_FIRE_CHAR = " .:-=+*#%"
+
+# APL graphic set (x3270 apl2uc): space, upper half, lower half, black square.
+_BLANK, _UP, _DN, _BOTH = 0x40, 0x93, 0x94, 0x95
+
+_COPPER_TEXT = (
+    "  *** 3270 DEMOSCENE *** COPPER BARS ON SIXTEEN COLOURS *** "
+    "GREETINGS TO EVERYONE ON THE GLASS ***  "
+)
+_SCROLL_TEXT = (
+    "   3270 SERVER   BUSHIDOCODES   GRAPHIC ESCAPE   MODIFY FIELD"
+    "   SIXTEEN COLOURS   "
+)
+_BIG_TEXT = "  GREETINGS FROM THE 3270    DEMOSCENE    NEVER DIES   "
+
+# 5x7 pixel font. '#' is ink. Packed into four APL half-block rows.
+_GLYPHS = {
+    " ": (".....", ".....", ".....", ".....", ".....", ".....", "....."),
+    "A": (".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    "B": ("####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."),
+    "C": (".###.", "#...#", "#....", "#....", "#....", "#...#", ".###."),
+    "D": ("####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."),
+    "E": ("#####", "#....", "#....", "####.", "#....", "#....", "#####"),
+    "F": ("#####", "#....", "#....", "####.", "#....", "#....", "#...."),
+    "G": (".###.", "#...#", "#....", "#.###", "#...#", "#...#", ".###."),
+    "H": ("#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    "I": ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"),
+    "J": ("..###", "...#.", "...#.", "...#.", "#..#.", "#..#.", ".##.."),
+    "K": ("#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"),
+    "L": ("#....", "#....", "#....", "#....", "#....", "#....", "#####"),
+    "M": ("#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"),
+    "N": ("#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"),
+    "O": (".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    "P": ("####.", "#...#", "#...#", "####.", "#....", "#....", "#...."),
+    "Q": (".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"),
+    "R": ("####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"),
+    "S": (".####", "#....", "#....", ".###.", "....#", "....#", "####."),
+    "T": ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."),
+    "U": ("#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    "V": ("#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."),
+    "W": ("#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"),
+    "X": ("#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"),
+    "Y": ("#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."),
+    "Z": ("#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"),
+    "0": (".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."),
+    "1": ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    "2": (".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"),
+    "3": (".###.", "#...#", "....#", "..##.", "....#", "#...#", ".###."),
+    "4": ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    "5": ("#####", "#....", "####.", "....#", "....#", "#...#", ".###."),
+    "6": (".##..", "#....", "####.", "#...#", "#...#", "#...#", ".###."),
+    "7": ("#####", "....#", "...#.", "..#..", ".#...", "#....", "#...."),
+    "8": (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    "9": (".###.", "#...#", "#...#", ".####", "....#", "....#", ".##.."),
+}
+
+_BOOT_LINES = (
+    "IEA371I SYS1.NUCLEUS LOADED",
+    "IEA246I LOAD REAL ADDR 00000000",
+    "IEA101A SPECIFY SYSTEM PARAMETERS FOR 3270",
+    "IEA847I NUCLEUS 1 SELECTED",
+    "IEA888I CONSOLE 3270 ACTIVE",
+    "IEF403I 3270 - STARTED - TIME=12.34.56",
+    "IEF196I 0327 ALLOCATED TO SYSLOG",
+    "SHASP426 DEMO   STARTED",
+    "SHASP373 DEMO   STARTED",
+    "IKT005I TCAS STARTED",
+    "IST020I VTAM INITIALIZATION COMPLETE",
+    "ICH70001I IBMUSER LAST ACCESS AT 12:34",
+    "ISPF 7.1.0 DEMO GALLERY READY",
+    "*** GREETINGS FROM THE 3270 ***",
+)
+
+
+def resolve_intro(option):
+    """The intro key for a gallery choice, or None.
+
+    ``1`` and ``COPPER`` both select the copper bars. Blank is None.
+    """
+    text = " ".join((option or "").split()).upper()
+    if not text:
+        return None
+    if text in _BY_KEY:
+        return text
+    return _BY_NAME.get(text)
+
+
+def intro_frames(key, model, *, color=False, bgcolor=False, session=None,
+                 seed=1, count=None):
+    """Rendered records for intro ``key`` on ``model``'s addressable canvas.
+
+    ``seed`` fixes every random choice. ``count`` overrides the default
+    length of the looping intros (the finale passes a short clip). Model 2
+    and a mono terminal still get a full sequence.
+    """
+    key = resolve_intro(key) or key
+    if key not in _BY_KEY:
+        raise ValueError(f"unknown intro {key!r}")
+    rows, cols, alt = _canvas(model)
+    kw = dict(color=bool(color), bgcolor=bool(bgcolor), session=session,
+              seed=int(seed))
+    if key == "6":
+        return _boot(rows, cols, alt, model, **kw)
+    if key == "7":
+        return _finale(rows, cols, alt, model, **kw)
+    n = _FRAMES[key] if count is None else int(count)
+    if n < 1:
+        raise ValueError("an intro needs at least one frame")
+    builders = {
+        "1": _copper_items,
+        "2": _plasma_items,
+        "3": _star_items,
+        "4": _scroll_items,
+        "5": _fire_items,
+    }
+    return _emit_all(rows, cols, alt, builders[key](rows, cols, n, **kw), **kw)
+
+
+def _sin(turns):
+    """Sine of ``turns`` cycles, in -1..1, from the fixed table."""
+    x = float(turns) % 1.0
+    if x < 0:
+        x += 1.0
+    return _SIN[int(x * 64) % 64] / 1000.0
+
+
+def _canvas(model):
+    """``(rows, cols, alternate)`` for an intro, matching ``page_flip``."""
+    rows, cols = addressable_canvas(model)
+    if model is None:
+        return rows, cols, False
+    alt = (rows > getattr(model, "default_rows", 24)
+           or cols > getattr(model, "default_cols", 80))
+    return rows, cols, alt
+
+
+def _hue(color, value):
+    return value if color else None
+
+
+def _label(text, color):
+    return Text(0, 1, text, DisplayIntensity.HIGH, color=_hue(color, Color.WHITE))
+
+
+def _emit(screen, items, *, erase, color, bgcolor, session):
+    if erase:
+        screen.items = list(items)
+        screen.sound_alarm = False
+        return screen.render(color=color, session=session, bgcolor=bgcolor)
+    return screen.render_partial(
+        items, color=color, session=session, bgcolor=bgcolor,
+        keyboard_restore=False)
+
+
+def _emit_all(rows, cols, alt, item_frames, *, color, bgcolor, session, seed=1):
+    screen = Screen(width=cols, depth=rows, alternate=alt)
+    return [
+        _emit(screen, items, erase=(i == 0), color=color, bgcolor=bgcolor,
+              session=session)
+        for i, items in enumerate(item_frames)
+    ]
+
+
+def _pack(pattern):
+    """Four APL half-block rows for a 7-pixel-high pattern."""
+    rows = list(pattern) + ["." * len(pattern[0])]
+    packed = []
+    for i in range(0, 8, 2):
+        line = bytearray()
+        for top, bot in zip(rows[i], rows[i + 1]):
+            up, down = top == "#", bot == "#"
+            if up and down:
+                line.append(_BOTH)
+            elif up:
+                line.append(_UP)
+            elif down:
+                line.append(_DN)
+            else:
+                line.append(_BLANK)
+        packed.append(bytes(line))
+    return tuple(packed)
+
+
+_FONT = {ch: _pack(pattern) for ch, pattern in _GLYPHS.items()}
+
+
+def _big_strip(message):
+    """Four byte-rows of APL glyphs for ``message``, plus a one-column gap."""
+    rows = [bytearray() for _ in range(4)]
+    gap = bytes([_BLANK])
+    for ch in message.upper():
+        glyph = _FONT.get(ch, _FONT[" "])
+        for i in range(4):
+            rows[i].extend(glyph[i])
+            rows[i].extend(gap)
+    if not rows[0]:
+        for i in range(4):
+            rows[i].extend(gap)
+    return tuple(bytes(r) for r in rows)
+
+
+def _window(strip_row, start, width):
+    if width < 1:
+        width = 1
+    if not strip_row:
+        return bytes([_BLANK]) * width
+    start %= len(strip_row)
+    doubled = strip_row + strip_row
+    window = doubled[start:start + width]
+    if len(window) < width:
+        window += bytes([_BLANK]) * (width - len(window))
+    return window
+
+
+def _copper_items(rows, cols, count, *, color, seed, **_kw):
+    """Rainbow bars on a sine, and a one-row sine scroller along the bottom."""
+    scroll_rows = 4 if rows >= 12 else 2
+    bar_top, bar_bot = 1, max(2, rows - scroll_rows)
+    scroll_top = rows - scroll_rows
+    text = _COPPER_TEXT
+    # One character per data column. The attribute sits on column 0.
+    width = max(1, cols - 1)
+    frames = []
+    for t in range(count):
+        items = [_label("COPPER", color)]
+        occupied = {}
+        phase = (seed % 16) / 16
+        for i, hue in enumerate(_RAINBOW):
+            if bar_bot - bar_top < 2:
+                break
+            span = bar_bot - bar_top - 1
+            y = bar_top + int(span * (0.5 + 0.5 * _sin(
+                t / count + phase + i / len(_RAINBOW))))
+            occupied[y] = hue
+        for y in range(bar_top, bar_bot):
+            hue = occupied.get(y)
+            if hue is None or not color:
+                ch = "#" if hue is not None else " "
+                items.append(Text(
+                    y, 0, ch * (cols - 1),
+                    DisplayIntensity.HIGH if hue is not None else DisplayIntensity.NORMAL))
+            else:
+                items.append(Text(
+                    y, 0, " " * (cols - 1), color=Color.TRUE_WHITE,
+                    background=hue, intensity=DisplayIntensity.HIGH))
+        hue = _RAINBOW[(t + seed) % len(_RAINBOW)]
+        lines = [[" "] * width for _ in range(scroll_rows)]
+        for i in range(width):
+            ch = text[(i + t) % len(text)]
+            amp = scroll_rows - 1
+            y = int(amp * (0.5 + 0.5 * _sin(i / 7.0 + t / count)))
+            lines[y][i] = ch
+        for y, line in enumerate(lines):
+            items.append(Text(
+                scroll_top + y, 0, "".join(line),
+                color=_hue(color, hue), intensity=DisplayIntensity.HIGH))
+        # A sprite rides the same sine. Its field attribute sits on ``rx``
+        # and the figure occupies the cells after it.
+        rider = "<*>"
+        rx = min(cols - 1 - len(rider), max(0, cols // 2))
+        ry = int((scroll_rows - 1) * (0.5 + 0.5 * _sin(0.25 + t / count)))
+        items.extend(sprite(
+            scroll_top + ry, rx, rider,
+            color=_hue(color, Color.YELLOW), intensity=DisplayIntensity.HIGH))
+        frames.append(items)
+    return frames
+
+
+def _plasma_bands(cols):
+    """``(attr_col, data_width)`` for a fixed grid. Five data cells compact to RA."""
+    bands = []
+    col = 0
+    while col + 5 < cols:
+        bands.append(col)
+        col += 6
+    return bands
+
+
+def _plasma_index(x, y, t, rows, cols):
+    v = (
+        _sin(x * 0.07 + t)
+        + _sin(y * 0.09 + t * 1.3)
+        + _sin((x + y) * 0.05 + t * 0.7)
+        + _sin(((x - cols / 2) ** 2 + (y - rows / 2) ** 2) ** 0.5 * 0.04 - t)
+    )
+    # v is about -4..4. Quantize onto the palette.
+    idx = int((v + 4.0) / 8.0 * (len(_PLASMA) - 1) + 0.5)
+    return max(0, min(len(_PLASMA) - 1, idx))
+
+
+def _plasma_items(rows, cols, count, *, color, seed, **_kw):
+    """Full-screen plasma. Colour frames after the first are Modify Field only."""
+    bands = _plasma_bands(cols)
+    origin = (seed % 64) / 64.0
+    frames = []
+    for t in range(count):
+        phase = origin + t / count
+        if not color:
+            items = [_label("PLASMA", color)] if t == 0 else []
+            for y in range(1, rows):
+                chars = []
+                for x in range(cols - 1):
+                    idx = _plasma_index(x, y, phase, rows, cols)
+                    chars.append(_FIRE_CHAR[idx % len(_FIRE_CHAR)])
+                items.append(Text(y, 0, "".join(chars)))
+            frames.append(items)
+            continue
+        if t == 0:
+            items = [_label("PLASMA", True)]
+            for y in range(1, rows):
+                for col in bands:
+                    idx = _plasma_index(col, y, phase, rows, cols)
+                    items.append(Text(
+                        y, col, " " * 5, color=Color.BLACK,
+                        background=_PLASMA[idx]))
+            frames.append(items)
+            continue
+        # Attribute-only. The cells painted on frame 0 keep their character.
+        items = []
+        for y in range(1, rows):
+            for col in bands:
+                idx = _plasma_index(col, y, phase, rows, cols)
+                items.append(ModifyField(
+                    y, col, color=Color.BLACK, background=_PLASMA[idx]))
+        frames.append(items)
+    return frames
+
+
+def _star_items(rows, cols, count, *, color, seed, **_kw):
+    """A 3D starfield. Near stars are ``*``, far stars are ``.``."""
+    rng = random.Random(seed)
+    n = max(24, min(110, (rows * cols) // 50))
+    stars = []
+    for _ in range(n):
+        stars.append([
+            rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(0.15, 1.0),
+        ])
+    frames = []
+    for t in range(count):
+        cells = {}
+        for star in stars:
+            star[2] -= 0.045
+            if star[2] <= 0.08:
+                star[0] = rng.uniform(-1.0, 1.0)
+                star[1] = rng.uniform(-1.0, 1.0)
+                star[2] = 1.0
+            z = star[2]
+            sx = int(round(cols / 2 + star[0] / z * cols * 0.40))
+            sy = int(round(rows / 2 + star[1] / z * rows * 0.42))
+            if not (1 <= sx <= cols - 1 and 1 <= sy <= rows - 1):
+                continue
+            if z > 0.72:
+                ch, hue = ".", Color.DEEP_BLUE
+            elif z > 0.40:
+                ch, hue = "+", Color.TURQUOISE
+            else:
+                ch, hue = "*", Color.TRUE_WHITE
+            # The attribute needs the cell to the left. Skip a star that
+            # would land on another star's character.
+            if (sy, sx) in cells or (sy, sx - 1) in cells:
+                continue
+            cells[(sy, sx)] = (ch, hue)
+        items = [_label("STARFIELD", color)]
+        for y in range(1, rows):
+            items.append(Text(y, 0, " " * (cols - 1)))
+        for (sy, sx), (ch, hue) in sorted(cells.items()):
+            items.append(Text(
+                sy, sx - 1, ch, color=_hue(color, hue),
+                intensity=DisplayIntensity.HIGH if ch == "*" else DisplayIntensity.NORMAL))
+        frames.append(items)
+    return frames
+
+
+def _scroll_items(rows, cols, count, *, color, seed, **_kw):
+    """A half-block marquee bouncing like a cracktro, plus a small scroller."""
+    strip = _big_strip(_BIG_TEXT)
+    glyph_w = max(1, cols - 2)
+    meter_row = rows - 2 if rows >= 12 else None
+    marquee_row = rows - 1
+    ceiling = meter_row if meter_row is not None else marquee_row
+    span = max(0, ceiling - 4)
+    small = marquee(
+        marquee_row, 1, max(1, cols - 3), _SCROLL_TEXT, steps=count,
+        color=_hue(color, Color.TURQUOISE))
+    phase = (seed % 8) / 8
+    frames = []
+    for t in range(count):
+        base = int(span * (0.5 + 0.5 * _sin(t / count + phase)))
+        if base + 3 >= ceiling:
+            base = max(0, ceiling - 4)
+        items = [Text(r, 0, " " * (cols - 1)) for r in range(ceiling)]
+        hue = _RAINBOW[(t // 2 + seed) % len(_RAINBOW)]
+        for i in range(4):
+            items.append(GraphicText(
+                base + i, 1, _window(strip[i], t + seed, glyph_w),
+                intensity=DisplayIntensity.HIGH, color=_hue(color, hue)))
+        if meter_row is not None:
+            width = max(4, cols - 6)
+            filled = int(width * (0.15 + 0.85 * (0.5 + 0.5 * _sin(t / count + 0.25))))
+            items.append(Text(meter_row, 1, " " * (width + 1)))
+            items.extend(bar(
+                meter_row, 1, width, filled, fill="#", track=".",
+                color=_hue(color, Color.YELLOW),
+                background=_hue(color, Color.ORANGE),
+                track_color=_hue(color, Color.BLUE)))
+        items.append(small[t])
+        frames.append(items)
+    return frames
+
+
+def _fire_items(rows, cols, count, *, color, seed, **_kw):
+    """Classic fire. Heat rises from the bottom row and cools as it climbs."""
+    width = max(1, cols - 1)
+    height = max(2, rows - 1)
+    rng = random.Random(seed)
+    heat = [[0] * width for _ in range(height)]
+    frames = []
+    for _t in range(count):
+        for x in range(width):
+            heat[-1][x] = 8 if rng.random() > 0.12 else rng.randrange(5, 9)
+        for y in range(height - 2, -1, -1):
+            for x in range(width):
+                src = min(width - 1, max(0, x + rng.choice((-1, 0, 0, 1))))
+                heat[y][x] = max(0, heat[y + 1][src] - rng.choice((0, 0, 1, 1, 2)))
+        items = [_label("FIRE", color)]
+        for y in range(height):
+            if not color:
+                items.append(Text(
+                    y + 1, 0, "".join(_FIRE_CHAR[min(8, v)] for v in heat[y])))
+                continue
+            # One field per row. SA runs carry each band's background, so a
+            # colour change does not spend a cell on another field attribute.
+            runs = []
+            run_v = heat[y][0]
+            run_len = 1
+            for x in range(1, width):
+                if heat[y][x] == run_v:
+                    run_len += 1
+                    continue
+                runs.append((" " * run_len, Color.BLACK, None, _FIRE[min(8, run_v)]))
+                run_v = heat[y][x]
+                run_len = 1
+            runs.append((" " * run_len, Color.BLACK, None, _FIRE[min(8, run_v)]))
+            items.append(Text.rich(y + 1, 0, runs))
+        frames.append(items)
+    return frames
+
+
+def _greet(rows, cols, alt, *, color):
+    """A WINDOW=YES greetings card, framed by ``frame_window``."""
+    screen = Screen(width=cols, depth=rows, alternate=alt)
+    screen.window = True
+    screen.window_title = "GREETINGS FROM THE 3270"
+    lines = (
+        ("PUSHED EVERY ORDER TO ITS LIMIT", Color.WHITE, DisplayIntensity.HIGH),
+        ("16 COLOURS   GE BOXES   MODIFY FIELD", Color.YELLOW, DisplayIntensity.NORMAL),
+        ("PLASMA   FIRE   STARS   SCROLLER", Color.TURQUOISE, DisplayIntensity.NORMAL),
+        ("BUSHIDOCODES / 3270-SERVER", Color.PALE_GREEN, DisplayIntensity.HIGH),
+    )
+    for i, (text, hue, intensity) in enumerate(lines):
+        screen.add(Text(i, 0, text, intensity, color=_hue(color, hue)))
+    frame_window(screen, rows=rows, cols=cols)
+    screen.alternate = alt
+    title = next(
+        (item for item in screen.items
+         if isinstance(item, Text) and item.text.startswith("PUSHED")),
+        None)
+    return screen, title
+
+
+def _boot(rows, cols, alt, model, *, color, bgcolor, session, seed):
+    """A fake IPL that types itself, then wipes into the greetings window."""
+    screen = Screen(width=cols, depth=rows, alternate=alt)
+    room = max(1, rows - 4)
+    lines = _BOOT_LINES[:room]
+    bar_w = max(4, cols - 6)
+    frames = []
+    for i, line in enumerate(lines):
+        items = [Text(
+            i + 1, 1, line,
+            DisplayIntensity.HIGH if i == len(lines) - 1 else DisplayIntensity.NORMAL,
+            color=_hue(color, Color.YELLOW if i == len(lines) - 1 else Color.GREEN))]
+        if i == 0:
+            items.insert(0, _label("BOOT", color))
+        # Blank the previous meter (it is one cell wider while partial) and
+        # draw the one that matches how far the IPL has got.
+        items.append(Text(rows - 2, 1, " " * (bar_w + 1)))
+        filled = max(1, int(bar_w * (i + 1) / len(lines)))
+        items.extend(bar(
+            rows - 2, 1, bar_w, filled, fill="#", track=".",
+            color=_hue(color, Color.GREEN),
+            background=_hue(color, Color.GREEN),
+            track_color=_hue(color, Color.BLUE)))
+        frames.append(_emit(
+            screen, items, erase=(i == 0), color=color, bgcolor=bgcolor,
+            session=session))
+    greet, title = _greet(rows, cols, alt, color=color)
+    src = Screen(width=cols, depth=rows, alternate=alt)
+    frames.extend(wipe(
+        src, greet, steps=4, direction="up", color=color, session=session,
+        bgcolor=bgcolor))
+    if title is not None:
+        frames.extend(attention_frames(
+            greet, title, alarm=True, color=color, session=session,
+            bgcolor=bgcolor, partial=True, pulse=bool(color), steps=2))
+    return frames
+
+
+def _hold(record, n):
+    return [record] * n
+
+
+def _clip(rows, cols, alt, items, *, color, bgcolor, session):
+    """Partials for every frame after the first. The first is a transition's dest."""
+    screen = Screen(width=cols, depth=rows, alternate=alt)
+    return [
+        _emit(screen, frame, erase=False, color=color, bgcolor=bgcolor,
+              session=session)
+        for frame in items[1:]
+    ]
+
+
+def _credits(rows, cols, alt, *, color):
+    """Two GE panes in the one partition: the name, and the intro list."""
+    screen = Screen(width=cols, depth=rows, alternate=alt)
+    height = max(8, rows - 3)
+    width = max(22, cols - 3)
+    left, right = split_view(
+        1, 1, width, height, axis="vertical", gap=1,
+        color=_hue(color, Color.BLUE))
+    screen.items = list(left.frame) + list(right.frame)
+    screen.items.extend(pane_text(
+        left,
+        ["3270", "DEMOSCENE", "", "SIXTEEN COLOURS", "GE BOXES", "MODIFY FIELD"],
+        color=_hue(color, Color.YELLOW), intensity=DisplayIntensity.HIGH))
+    screen.items.extend(pane_text(
+        right,
+        ["COPPER", "PLASMA", "STARFIELD", "SCROLLER", "FIRE", "BOOT"],
+        color=_hue(color, Color.TURQUOISE)))
+    footer = Text(
+        rows - 1, 1, "PF3 EXITS", DisplayIntensity.HIGH,
+        color=_hue(color, Color.WHITE))
+    screen.add(footer)
+    return screen, right, footer
+
+
+def _finale(rows, cols, alt, model, *, color, bgcolor, session, seed):
+    """Short clips of each intro, joined by wipe / dissolve / scroll / page flip."""
+    banner = Screen(width=cols, depth=rows, alternate=alt)
+    word = _big_strip("FINALE")
+    glyph_w = min(max(1, cols - 4), len(word[0]))
+    base = max(0, (rows - 6) // 2)
+    left = max(1, (cols - glyph_w - 2) // 2)
+    banner.items = [
+        GraphicText(base + i, left, word[i][:glyph_w],
+                    intensity=DisplayIntensity.HIGH,
+                    color=_hue(color, Color.YELLOW))
+        for i in range(4)
+    ]
+    banner.add(Text(
+        min(rows - 1, base + 5), max(1, (cols - 22) // 2),
+        "THE 3270 DEMOSCENE", DisplayIntensity.HIGH,
+        color=_hue(color, Color.TURQUOISE)))
+    frames = _hold(page_flip(
+        banner, model, color=color, session=session, bgcolor=bgcolor), 8)
+
+    clips = (
+        ("wipe", _copper_items, 16),
+        ("dissolve", _plasma_items, 14),
+        ("scroll", _star_items, 14),
+        ("wipe", _scroll_items, 16),
+        ("dissolve", _fire_items, 14),
+    )
+    src = Screen(width=cols, depth=rows, alternate=alt)
+    for kind, builder, n in clips:
+        items = builder(rows, cols, n, color=color, seed=seed)
+        dest = Screen(width=cols, depth=rows, alternate=alt)
+        dest.items = list(items[0])
+        if kind == "wipe":
+            frames.extend(wipe(
+                src, dest, steps=3, color=color, session=session, bgcolor=bgcolor))
+        elif kind == "dissolve":
+            frames.extend(dissolve(
+                src, dest, passes=3, color=color, session=session, bgcolor=bgcolor))
+        else:
+            frames.extend(scroll(
+                src, dest, steps=3, direction="up", color=color, session=session,
+                bgcolor=bgcolor))
+        frames.extend(_clip(
+            rows, cols, alt, items, color=color, bgcolor=bgcolor, session=session))
+
+    greet, title = _greet(rows, cols, alt, color=color)
+    frames.extend(wipe(
+        src, greet, steps=4, direction="down", color=color, session=session,
+        bgcolor=bgcolor))
+    if title is not None:
+        frames.extend(attention_frames(
+            greet, title, alarm=True, color=color, session=session,
+            bgcolor=bgcolor, partial=True, pulse=bool(color), steps=2))
+
+    credits, right, footer = _credits(rows, cols, alt, color=color)
+    frames.append(page_flip(
+        credits, model, color=color, session=session, bgcolor=bgcolor))
+    pages = (
+        ["COPPER", "PLASMA", "STARFIELD", "SCROLLER", "FIRE", "BOOT"],
+        ["16 COLOURS", "BACKGROUND", "MODIFY FIELD", "GE BOXES", "PAGE FLIP", "WINDOW"],
+        ["BUSHIDOCODES", "3270-SERVER", "", "PF3", "EXITS", "THE GALLERY"],
+    )
+    for lines in pages:
+        frames.append(render_pane(
+            credits, right,
+            pane_text(right, lines, color=_hue(color, Color.TURQUOISE),
+                      intensity=DisplayIntensity.HIGH),
+            color=color, session=session, bgcolor=bgcolor, keyboard_restore=False))
+    frames.extend(attention_frames(
+        credits, footer, alarm=False, color=color, session=session,
+        bgcolor=bgcolor, partial=True, pulse=False))
+    return frames

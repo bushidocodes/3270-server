@@ -78,6 +78,37 @@ Option `6` (Command) — after typing `TIME`:
   IKJ56650I TIME-08:31:45 PM DATE-2026.181 DAY-TUESDAY
 ```
 
+### Demoscene gallery
+
+Type **`DEMO`** on the ISPF option line (a session command, like `EFFECTS` — the bundled Primary Option Menu is unchanged) and press Enter. The gallery is `panels/demo.dtl`, a WIDTH/DEPTH **FIT** panel, so a model 3/4/5 draws it on the alternate canvas and a model 2 stays 24×80. Pick a number, or the choice's keyword:
+
+| Option | Intro | What it does |
+|--------|-------|--------------|
+| `1` | Copper | Sixteen-colour bars on a sine, and a sine-wave scroller with a sprite riding it |
+| `2` | Plasma | Full-screen plasma. The first frame paints the cells; every frame after is Modify Field only |
+| `3` | Starfield | A depth-cued starfield (`.` `+` `*` ) |
+| `4` | Scroller | A bouncing cracktro marquee drawn with APL half-block glyphs, plus a small text scroller |
+| `5` | Fire | Classic fire, heat rising off the bottom row |
+| `6` | Boot | A fake IPL console that wipes into a `WINDOW=YES` greetings pop-up |
+| `7` | Finale | Short clips of the above, joined by wipe, dissolve, scroll, and page-flip, then a two-pane credits card |
+
+PF3 returns to the gallery (Enter plays the intro again). PF3 on the gallery returns to the Primary Option Menu.
+
+The intros are generated, not stored. The same seed is the same bytes. They play at **10 frames per second** (`demo.TARGET_FPS`): a colour frame stays under about 16 KB, and the plasma frames after the first are attributes only, which is comfortable on an ordinary TN3270 link. A mono terminal gets the same motion in characters, with no extended colour. A terminal that does not advertise background colour gets the reverse-video fallback instead of XA `0x45`. Model 2 never leaves the 24×80 default space; model 4 (43×80) and model 5 (27×132) use Erase/Write Alternate, including the finale's page flips.
+
+#### Recording a clip for X
+
+`scripts/record-demo.sh` launches the server and a real **x3270** under Xvfb and drives the whole gallery — every intro, then the finale — while ffmpeg grabs the desktop. It uses model **5** (`3279-5-E`, the 27×132 alternate canvas) and the `3270gt24` font, the largest cell that still fits that window in a 1920×1080 frame on a dark background. A model-4 window (`3279-4-E`, 43×80) is the taller canvas; pair it with `3270-20` so the 43 rows fit the same frame.
+
+```sh
+# needs Xvfb, x3270, ffmpeg, and ffprobe. xdotool centers the window.
+scripts/record-demo.sh demo-gallery.mp4
+```
+
+The file is H.264, yuv420p, 30 fps, 1920×1080, with a title card and an end card that names <https://github.com/bushidocodes/3270-server>. It is meant to land under about 2:20 and well under 512 MB. The script checks that with ffprobe and exits non-zero if the file misses it. CI does not run the recording, and the MP4 is gitignored.
+
+To watch it yourself instead of recording: `python server.py`, then `x3270 -model 3279-5-E -efont 3270gt24 localhost:2323`. Log on as `IBMUSER` / `SYS1`, type `DEMO`, and pick an intro. `3270` is the smaller default font. On x3270 4.5 or newer, `-set qrBgColor` makes the terminal advertise background colour, so the bars and the plasma fill instead of reversing; older x3270 builds show the same frames in reverse video.
+
 Option `1` (View) browsing the ISPF menu's own source (`1` → member `ISPF`):
 
 ```
@@ -232,6 +263,7 @@ structured_fields.py — outbound Write-Structured-Field builders (Query, Set Re
                   partitions, Load PS), each a one-liner over the wsf() framing primitive (#353)
 screen.py       — Screen/Field model: renders to a 3270 data stream, parses responses
 effects.py      — box, bar, marquee, sprite, transitions, window frames, attention, and a fake two-pane split
+demo.py         — the DEMO gallery: copper, plasma, starfield, scroller, fire, boot, and the finale
 dtl.py          — Dialog Tag Language parser: load_panel() → Screen, load_message_member() → MessageCatalog
 panels/         — the screens authored declaratively (ISPF ISPPLIB)
   logon.dtl       z/OS TSO/E LOGON panel
@@ -246,6 +278,7 @@ panels/         — the screens authored declaratively (ISPF ISPPLIB)
   command.dtl     TSO Command Shell (option 6)
   dlgtest.dtl     Dialog Test variable display (option 7; a <lstfld> table)
   effects.dtl     Effects demo (type EFFECTS on the option line; PF3 returns)
+  demo.dtl        Demoscene gallery (type DEMO; 1–7 play an intro, PF3 returns)
   popup.dtl       WINDOW=YES pop-up (type POPUP; Enter accepts, PF3 cancels)
   editentry.dtl   Edit entry panel (option 2)
   foreground.dtl  Foreground language-processing sub-menu (option 4)

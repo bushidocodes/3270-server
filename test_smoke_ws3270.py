@@ -1910,3 +1910,43 @@ def test_s3270_split_view_updates_one_pane_and_leaves_the_other():
     assert "ActivatePartition" not in trace
     assert "DestroyPartition" not in trace
     assert "WriteStructuredField" not in trace
+
+
+def test_s3270_demo_gallery_plays_one_intro_and_pf3_returns():
+    """DEMO opens the gallery, one intro plays, and PF3 steps back out.
+
+    Log on, type DEMO, choose copper (option 1), and wait until the keyboard
+    unlocks. The glass shows the copper label and the sprite. PF3 returns to
+    the gallery; PF3 again returns to the Primary Option Menu. Skipped when
+    no s3270/ws3270 is installed. The intro is a few seconds at the gallery's
+    10 fps, so this stays a single short smoke test.
+    """
+    _require_emulator()
+    port = _serve_one_client()
+    out, trace = _drive_traced(port, [
+        "Wait(20,InputField)",
+        "String(IBMUSER)", "Tab()", "String(SYS1)", "Enter()",
+        "Wait(20,Output)",
+        "String(DEMO)", "Enter()",
+        "Wait(10,Output)",
+        "String(1)", "Enter()",
+        "Wait(20,Unlock)",
+        "Ascii()",
+        "PF(3)",
+        "Wait(10,Output)",
+        "Ascii()",
+        "PF(3)",
+        "Wait(10,Output)",
+        "Ascii()",
+        "Quit()",
+    ])
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+    assert "Data stream error" not in trace
+
+    copper = out.find("COPPER")
+    gallery = out.find("DEMO Gallery", copper if copper != -1 else 0)
+    menu = out.find("ISPF Primary Option Menu", gallery if gallery != -1 else 0)
+    assert copper != -1 and gallery != -1 and menu != -1, out[-2500:]
+    assert copper < gallery < menu
+    assert "<*>" in out[copper:gallery], out[copper:gallery][-1500:]
+    assert "RepeatToAddress" in trace or "GraphicEscape" in trace
