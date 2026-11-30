@@ -90,7 +90,15 @@ From the Primary Option Menu choose **`13`** (z/OS User Applications), then **`5
 | `4` | Scroller | A bouncing cracktro marquee drawn with APL half-block glyphs, plus a small text scroller |
 | `5` | Fire | Classic fire, heat rising off the bottom row |
 | `6` | Boot | A fake IPL console that wipes into a `WINDOW=YES` greetings pop-up |
-| `7` | Finale | Short clips of the above, joined by wipe, dissolve, scroll, and page-flip, then a two-pane credits card |
+| `7` | Finale | Short clips of intros 1–6, joined by wipe, dissolve, scroll, and page-flip, then a two-pane credits card |
+| `8` | Toasters | Winged toasters and toast (APL full blocks) drifting down-left |
+| `9` | Fish | An aquarium: fish at different speeds, rising bubbles, swaying seaweed |
+| `10` | Night | A city skyline, twinkling windows, and a shooting star |
+| `11` | Warp | Stars streaming outward from the centre, with a longer tail than intro 3 |
+| `12` | Flag | Thirteen red and white stripes and a blue canton of white stars, rippling on a sine |
+| `13` | Messages | Four coloured lines of the effects marquee |
+
+Options 8–13 are an After Dark set on the same gallery (the menu labels the group). They use the same loop, the same canvas, and the same mono fallback. The flag's stripes are background colour, so a terminal without it still paints them in reverse video; the stars are white asterisks with no background, so they stay visible either way.
 
 An intro **loops** until PF3 (Clear and the PA keys leave it too). The keyboard stays unlocked and the server polls between frames, so PF3 is taken on the next frame rather than at the end of a cycle. PF3 on the gallery returns to z/OS User Applications. `EFFECTS` is still the session command it always was.
 
@@ -265,7 +273,7 @@ structured_fields.py — outbound Write-Structured-Field builders (Query, Set Re
                   partitions, Load PS), each a one-liner over the wsf() framing primitive (#353)
 screen.py       — Screen/Field model: renders to a 3270 data stream, parses responses
 effects.py      — box, bar, marquee, sprite, transitions, window frames, attention, and a fake two-pane split
-demo.py         — the demoscene gallery: copper, plasma, starfield, scroller, fire, boot, and the finale
+demo.py         — the demoscene gallery: copper, plasma, starfield, scroller, fire, boot, the finale, and After Dark screensavers
 dtl.py          — Dialog Tag Language parser: load_panel() → Screen, load_message_member() → MessageCatalog
 panels/         — the screens authored declaratively (ISPF ISPPLIB)
   logon.dtl       z/OS TSO/E LOGON panel
@@ -280,7 +288,7 @@ panels/         — the screens authored declaratively (ISPF ISPPLIB)
   command.dtl     TSO Command Shell (option 6)
   dlgtest.dtl     Dialog Test variable display (option 7; a <lstfld> table)
   effects.dtl     Effects demo (type EFFECTS on the option line; PF3 returns)
-  demo.dtl        Demoscene gallery (option 13.5; 1–7 loop until PF3, PF3 returns to zuser)
+  demo.dtl        Demoscene gallery (option 13.5; 1–13 loop until PF3, PF3 returns to zuser)
   popup.dtl       WINDOW=YES pop-up (type POPUP; Enter accepts, PF3 cancels)
   editentry.dtl   Edit entry panel (option 2)
   foreground.dtl  Foreground language-processing sub-menu (option 4)

@@ -168,7 +168,7 @@ drawtext=fontfile=${FONT}:textfile=${WORKDIR}/card-sub.txt:fontsize=34:fontcolor
 }
 
 # Short enough that the copper bars are on screen inside the first 3 seconds.
-card "$WORKDIR/title.mp4" "3270 DEMOSCENE" "copper   plasma   starfield   fire" 1.8
+card "$WORKDIR/title.mp4" "3270 DEMOSCENE" "copper   toasters   fish   flag" 1.8
 card "$WORKDIR/end.mp4" "GREETINGS FROM THE 3270" "https://github.com/bushidocodes/3270-server" 3.5
 
 # 1440x768 cells scaled to fill 1920x1080. The cell grid is 1.875:1 and
@@ -244,6 +244,12 @@ WATCH = (
     ("5", 7.0),
     ("6", 8.0),
     ("7", 16.0),
+    ("8", 6.0),
+    ("9", 6.0),
+    ("10", 6.0),
+    ("11", 5.0),
+    ("12", 7.0),
+    ("13", 5.0),
 )
 
 call("Wait(20,InputField)", 25)

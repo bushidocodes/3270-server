@@ -1,4 +1,5 @@
-"""Demoscene gallery: seven intros on the 3270 orders this server already sends.
+"""Demoscene gallery: seven intros, plus an After Dark set, on the 3270 orders
+this server already sends.
 
 ``intro_frames`` builds one intro as a list of rendered records for
 :func:`session.play_frames`. The target rate is :data:`TARGET_FPS` (10). A
@@ -19,6 +20,14 @@ the screen: Set Attribute paints a background on every cell, so a field
 start never leaves a dark column. Copper bars are that same fill. The sine
 scroller is coloured glyphs with no background, so the letters stay visible
 on a terminal that only has reverse video.
+
+Options 8-13 are the After Dark set on the same menu: flying toasters (the
+toast is an APL full block), an aquarium, a night skyline, a warp starfield,
+a waving flag, and a text marquee. The flag is 13 red and white stripes
+and a blue canton of white stars. A sine shifts each column and a second sine
+lights a crest, so the cloth ripples. Stars and any glyph that has to stay
+readable are drawn with no background: on a terminal without background colour
+a filled cell is reverse video and would hide the character.
 """
 import random
 
@@ -58,6 +67,12 @@ _FRAMES = {
     "3": 36,
     "4": 56,
     "5": 32,
+    "8": 40,
+    "9": 40,
+    "10": 36,
+    "11": 36,
+    "12": 32,
+    "13": 48,
 }
 
 # (key, keyword, one-line title). Keys match panels/demo.dtl's choices.
@@ -69,6 +84,12 @@ INTROS = (
     ("5", "FIRE", "Fire"),
     ("6", "BOOT", "Mainframe boot"),
     ("7", "FINALE", "Finale"),
+    ("8", "TOASTERS", "Flying toasters"),
+    ("9", "FISH", "Aquarium"),
+    ("10", "NIGHT", "Starry night"),
+    ("11", "WARP", "Warp starfield"),
+    ("12", "FLAG", "Waving flag"),
+    ("13", "MESSAGES", "Text marquee"),
 )
 
 _BY_KEY = {key: (name, title) for key, name, title in INTROS}
@@ -218,6 +239,12 @@ def intro_frames(key, model, *, color=False, bgcolor=False, session=None,
         "3": _star_items,
         "4": _scroll_items,
         "5": _fire_items,
+        "8": _toaster_items,
+        "9": _fish_items,
+        "10": _night_items,
+        "11": _warp_items,
+        "12": _flag_items,
+        "13": _message_items,
     }
     return _emit_all(rows, cols, alt, builders[key](rows, cols, n, **kw), **kw)
 
@@ -589,6 +616,472 @@ def _fire_items(rows, cols, count, *, color, seed, **_kw):
         _write(cells, cols, 0, 1, "FIRE",
                Color.YELLOW if color else None, clear_bg=True)
         frames.append([_paint(cells, color=color)])
+    return frames
+
+
+def _stamp(cells, cols, name, color):
+    """A readable name in the title row. No background, so reverse video keeps it."""
+    _write(cells, cols, 0, 1, name, Color.WHITE if color else None, clear_bg=True)
+
+
+def _flyer_pos(x, y, speed, t, cols, rows, w, h):
+    """Wrap a sprite that drifts left and down. ``(x, y)`` is the t=0 origin.
+
+    The result can sit a sprite-width outside the glass, so a figure slides
+    off one edge and back in from the other instead of popping.
+    """
+    span_x = cols + w
+    span_y = rows + h
+    return (x - speed * t) % span_x - w, (y + speed * t) % span_y - h
+
+
+_TOASTER_A = (
+    " \\~/ ",
+    ".---.",
+    "|[] |",
+    "`---'",
+)
+_TOASTER_B = (
+    " /~\\ ",
+    ".---.",
+    "| []|",
+    "`---'",
+)
+
+
+def _toaster_hue(ch, color):
+    if not color:
+        return None
+    if ch in "\\/~":
+        return Color.PALE_TURQUOISE
+    if ch in "[]":
+        return Color.YELLOW
+    return Color.WHITE
+
+
+def _blit(cells, cols, row, col, art, color, hue_of):
+    for dy, line in enumerate(art):
+        for dx, ch in enumerate(line):
+            if ch == " ":
+                continue
+            _put(cells, cols, row + dy, col + dx, ch, hue_of(ch, color), clear_bg=True)
+
+
+def _toast_glyphs(row, col, rows, cols, color):
+    """A toast slice: two rows of APL full blocks. The attribute sits one
+    column left of the glyphs, so ``col`` is the first visible cell."""
+    if row < 0 or col < 1 or col + 2 >= cols:
+        return []
+    items = []
+    for dy, hue in enumerate((Color.ORANGE, Color.YELLOW)):
+        if row + dy >= rows:
+            break
+        items.append(GraphicText(
+            row + dy, col - 1, bytes([_BOTH, _BOTH, _BOTH]),
+            intensity=DisplayIntensity.HIGH, color=_hue(color, hue)))
+    return items
+
+
+def _fleet(seed, cols, rows):
+    """Toasters and toast. Two of them start on the glass; the rest are seeded."""
+    rng = random.Random(seed)
+    n = 5 if cols < 100 else 7
+    fleet = []
+    for i in range(n):
+        kind = "toast" if i % 3 == 2 else "toaster"
+        w, h = (3, 2) if kind == "toast" else (5, 4)
+        x = rng.randrange(cols + w)
+        y = rng.randrange(rows + h)
+        if i == 0:
+            x, y = cols // 2 + w, rows // 4 + h
+        elif i == 2:
+            x, y = cols // 3 + w, rows // 3 + h
+        fleet.append({
+            "kind": kind, "x": x, "y": y, "w": w, "h": h,
+            "speed": 1 + (i % 3), "flap": i % 2,
+        })
+    return fleet
+
+
+def _toaster_items(rows, cols, count, *, color, seed, **_kw):
+    """Winged toasters and toast, drifting down-left the way After Dark did."""
+    fleet = _fleet(seed, cols, rows)
+    frames = []
+    for t in range(count):
+        cells = _blank(rows, cols, color=color)
+        glyphs = []
+        for spec in fleet:
+            x, y = _flyer_pos(
+                spec["x"], spec["y"], spec["speed"], t, cols, rows,
+                spec["w"], spec["h"])
+            if spec["kind"] == "toaster":
+                art = _TOASTER_B if (t // 2 + spec["flap"]) % 2 else _TOASTER_A
+                _blit(cells, cols, y, x, art, color, _toaster_hue)
+            else:
+                glyphs.extend(_toast_glyphs(y, x, rows, cols, color))
+        _stamp(cells, cols, "TOASTERS", color)
+        frames.append([_paint(cells, color=color), *glyphs])
+    return frames
+
+
+def _fish_col(x, direction, speed, t, cols, art_len):
+    """Horizontal wrap. Positive ``direction`` swims right."""
+    span = cols + art_len
+    return (x + direction * speed * t) % span - art_len
+
+
+def _bubble_row(index, t, rows, speed):
+    """A bubble's row. It climbs, then reappears at the bottom."""
+    span = max(1, rows - 2)
+    start = (index * 5 + 3) % span
+    return (start - speed * t) % span + 1
+
+
+_FISH = (
+    ("><>", 1, Color.YELLOW),
+    ("<><", -1, Color.ORANGE),
+    ("><)))>", 1, Color.PINK),
+    ("<(((><", -1, Color.TURQUOISE),
+    ("><>>", 1, Color.PALE_GREEN),
+    ("<<><", -1, Color.WHITE),
+)
+
+
+def _fish_items(rows, cols, count, *, color, seed, **_kw):
+    """Fish at different speeds, bubbles rising, seaweed leaning with the sine."""
+    rng = random.Random(seed + 5)
+    nfish = 4 if cols < 100 else 6
+    fish = []
+    for i in range(nfish):
+        art, direction, hue = _FISH[i % len(_FISH)]
+        fish.append({
+            "art": art, "dir": direction, "hue": hue,
+            "x": rng.randrange(cols),
+            "y": 2 + (i * max(1, (rows - 6)) // nfish) % max(1, rows - 5),
+            "speed": 1 + (i % 3),
+            "bob": (i % 5) / 5.0,
+        })
+    # One fish of each direction starts where the first frame can show it.
+    fish[0]["x"] = max(0, cols // 5)
+    if len(fish) > 1:
+        fish[1]["x"] = max(0, cols // 2)
+    nbub = max(6, min(16, cols // 10))
+    bubbles = [(rng.randrange(max(1, cols)), i, 1 + (i % 3)) for i in range(nbub)]
+    nweed = max(3, min(10, cols // 14))
+    weeds = [3 + (i * max(1, cols - 6) // nweed) % max(1, cols - 4) for i in range(nweed)]
+    frames = []
+    for t in range(count):
+        cells = _blank(rows, cols, color=color)
+        phase = t / count
+        for y in range(2, max(2, rows - 3)):
+            if y % 3 != 2:
+                continue
+            for x in range(cols):
+                if _sin(x / 9.0 + y / 6.0 + phase) > 0.15:
+                    _put(cells, cols, y, x, "~",
+                         Color.BLUE if color else None, clear_bg=True)
+        for y in range(max(0, rows - 2), rows):
+            for x in range(0 if y else 1, cols):
+                if color:
+                    _put(cells, cols, y, x, " ", Color.BLACK, Color.BLUE)
+                else:
+                    _put(cells, cols, y, x, "~")
+        for i, x in enumerate(weeds):
+            lean = 1 if _sin(phase + i / 3.0) >= 0 else -1
+            height = 2 + (i % 3)
+            for dy in range(height):
+                ch = "|" if dy == 0 else ("/" if lean > 0 else "\\")
+                _put(cells, cols, rows - 2 - dy, x + lean * dy, ch,
+                     Color.GREEN if color else None, clear_bg=True)
+        for i, (x, index, speed) in enumerate(bubbles):
+            by = _bubble_row(index, t, rows, speed)
+            ch = "o" if i % 2 == 0 else "."
+            _put(cells, cols, by, x, ch,
+                 Color.PALE_TURQUOISE if color else None, clear_bg=True)
+        for spec in fish:
+            x = _fish_col(spec["x"], spec["dir"], spec["speed"], t, cols, len(spec["art"]))
+            bob = int(round(_sin(phase + spec["bob"])))
+            y = spec["y"] + bob
+            for dx, ch in enumerate(spec["art"]):
+                _put(cells, cols, y, x + dx, ch,
+                     spec["hue"] if color else None, clear_bg=True)
+        _stamp(cells, cols, "FISH", color)
+        frames.append([_paint(cells, color=color)])
+    return frames
+
+
+def _window_lit(x, y, t, seed):
+    """A window's lamp. The period is a few frames, so the skyline twinkles."""
+    return (x * 3 + y * 5 + t // 3 + seed) % 5 != 0
+
+
+def _shooting_star(t, seed, cols, rows):
+    """A short diagonal streak, present for the first half of each period."""
+    period = 16
+    age = (t + seed) % period
+    if age >= 7:
+        return []
+    x = 6 + age * max(3, cols // 18)
+    y = 1 + age
+    return [(y + k, x - k * 2, ch) for k, ch in enumerate("*+.")]
+
+
+def _skyline(seed, cols, rows):
+    rng = random.Random(seed + 11)
+    buildings = []
+    x = 1
+    stride = 7 if cols < 100 else 8
+    while x < cols - 3:
+        w = 4 if cols < 100 else 5
+        room = max(2, rows // 3)
+        h = 3 + rng.randrange(room)
+        buildings.append((x, w, min(h, rows - 3)))
+        x += stride
+    nstars = max(8, min(36, cols // 4))
+    stars = []
+    for i in range(nstars):
+        stars.append((
+            rng.randrange(max(1, cols)),
+            rng.randrange(1, max(2, rows // 3)),
+            i,
+        ))
+    return buildings, stars
+
+
+def _night_items(rows, cols, count, *, color, seed, **_kw):
+    """A skyline on a deep-blue night, twinkling windows, and a shooting star."""
+    buildings, stars = _skyline(seed, cols, rows)
+    base = rows - 1
+    frames = []
+    for t in range(count):
+        cells = _blank(rows, cols, color=color, fg=Color.BLACK, bg=Color.DEEP_BLUE)
+        if not color:
+            cells = _blank(rows, cols, color=False)
+        for sx, sy, i in stars:
+            glyph = " .+*"[(t + i + seed) % 4]
+            if glyph != " ":
+                hue = Color.WHITE if (i + t) % 3 else Color.PALE_TURQUOISE
+                _put(cells, cols, sy, sx, glyph, hue if color else None, clear_bg=True)
+        for sy, sx, ch in _shooting_star(t, seed, cols, rows):
+            _put(cells, cols, sy, sx, ch,
+                 Color.TRUE_WHITE if color else None, clear_bg=True)
+        for bx, bw, bh in buildings:
+            for dy in range(bh):
+                y = base - dy
+                for dx in range(bw):
+                    cx = bx + dx
+                    lit = (dx == bw // 2 and dy % 2 == 1
+                           and _window_lit(cx, y, t, seed))
+                    if color:
+                        bg = Color.YELLOW if lit else Color.BLACK
+                        _put(cells, cols, y, cx, " ", Color.BLACK, bg)
+                    else:
+                        _put(cells, cols, y, cx, "*" if lit else "#")
+        _stamp(cells, cols, "NIGHT", color)
+        frames.append([_paint(cells, color=color)])
+    return frames
+
+
+def _warp_point(x, y, z, cols, rows):
+    """Project one star. A smaller ``z`` sits further from the centre."""
+    if z < 0.05:
+        z = 0.05
+    sx = int(round(cols / 2 + x / z * cols * 0.48))
+    sy = int(round(rows / 2 + y / z * rows * 0.48))
+    return sx, sy
+
+
+def _warp_items(rows, cols, count, *, color, seed, **_kw):
+    """Stars streaking out from the centre, with a longer tail than the intro."""
+    rng = random.Random(seed + 23)
+    n = max(28, min(80, (rows * cols) // 50))
+    stars = [
+        [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(0.2, 1.0)]
+        for _ in range(n)
+    ]
+    trail = (
+        (0.32, ".", Color.BLUE),
+        (0.22, ".", Color.TURQUOISE),
+        (0.12, "+", Color.PALE_TURQUOISE),
+        (0.05, "+", Color.YELLOW),
+        (0.0, "*", Color.TRUE_WHITE),
+    )
+    frames = []
+    for _t in range(count):
+        cells = _blank(rows, cols, color=color)
+        _put(cells, cols, rows // 2, cols // 2, "+",
+             Color.GRAY if color else None, clear_bg=True)
+        for star in stars:
+            star[2] -= 0.12
+            if star[2] <= 0.06:
+                star[0] = rng.uniform(-1.0, 1.0)
+                star[1] = rng.uniform(-1.0, 1.0)
+                star[2] = 1.0
+            for extra, ch, hue in trail:
+                sx, sy = _warp_point(star[0], star[1], star[2] + extra, cols, rows)
+                _put(cells, cols, sy, sx, ch, hue if color else None, clear_bg=True)
+        _stamp(cells, cols, "WARP", color)
+        frames.append([_paint(cells, color=color)])
+    return frames
+
+
+def _flag_geom(rows, cols):
+    """A full-height flag under a one-row title. The canton is seven thirteenths.
+
+    Stripes share the rows as evenly as the height allows, so a one-row sine
+    offset jags the boundary instead of swapping a whole stripe for its neighbour.
+    """
+    top = 1 if rows > 4 else 0
+    height = max(1, rows - top)
+    width = max(1, cols)
+    canton_h = max(1, min(height, (height * 7) // 13))
+    canton_w = max(1, min(width, (width * 2) // 5))
+    stripe_h = max(1, height // 13)
+    return top, 0, height, width, canton_h, canton_w, stripe_h
+
+
+def _stripe_index(fy, height):
+    if fy < 0 or fy >= height or height < 1:
+        return None
+    return min(12, (fy * 13) // height)
+
+
+def _flag_phase(t, count, seed):
+    count = max(1, int(count))
+    return (t % count) / count + (abs(int(seed)) % 8) / 8.0
+
+
+def _flag_amp(stripe_h):
+    """One row on a short stripe, two once a stripe is thick enough to survive it."""
+    return 1 if stripe_h < 3 else 2
+
+
+def _flag_shift(col, t, rows, cols, *, seed=1, count=32):
+    """Rows a column is dropped. Quantised to 4 columns so the runs stay long."""
+    *_, stripe_h = _flag_geom(rows, cols)
+    phase = _flag_phase(t, count, seed)
+    band = max(0, col) // 4
+    return int(round(_flag_amp(stripe_h) * _sin(band / 6.0 + phase)))
+
+
+def _flag_crest(col, t, rows, cols, *, seed=1, count=32):
+    """The lighter band travelling across the cloth."""
+    phase = _flag_phase(t, count, seed)
+    band = max(0, col) // 4
+    return _sin(band / 5.0 + phase + 0.15) > 0.4
+
+
+def _is_star(fx, fy, canton_w, canton_h):
+    """A staggered star in the canton, with a one-cell margin."""
+    if canton_w < 3 or canton_h < 3:
+        return fx == canton_w // 2 and fy == canton_h // 2
+    if not (1 <= fx < canton_w - 1 and 1 <= fy < canton_h - 1):
+        return False
+    if fy % 2 == 0:
+        return False
+    offset = 0 if (fy // 2) % 2 == 0 else 1
+    return fx >= offset and (fx - offset) % 2 == 0
+
+
+def _flag_cell(col, row, t, rows, cols, *, seed=1, count=32):
+    """One cell of the flag: ``(kind, crest, mono_char)``.
+
+    ``kind`` is ``sky``, ``red``, ``white``, ``blue``, or ``star``. The mono
+    character is what a terminal with no extended colour draws.
+    """
+    top, left, height, width, canton_h, canton_w, _stripe_h = _flag_geom(rows, cols)
+    # Row 0 is the title bar, so the wave cannot drag a stripe over the name.
+    if rows > 4 and row == 0:
+        return "sky", False, " "
+    crest = _flag_crest(col, t, rows, cols, seed=seed, count=count)
+    fx = col - left
+    if fx < 0 or fx >= width:
+        return "sky", False, " "
+    shift = _flag_shift(col, t, rows, cols, seed=seed, count=count)
+    fy = row - top - shift
+    if fy < 0 or fy >= height:
+        return "sky", crest, " "
+    if fx < canton_w and fy < canton_h:
+        if _is_star(fx, fy, canton_w, canton_h):
+            return "star", crest, "*"
+        return "blue", crest, "+"
+    stripe = _stripe_index(fy, height)
+    if stripe is None:
+        return "sky", crest, " "
+    if stripe % 2 == 0:
+        return "red", crest, "#"
+    return "white", crest, "="
+
+
+_FLAG_BG = {
+    "red": (Color.RED, Color.ORANGE),
+    "white": (Color.WHITE, Color.TRUE_WHITE),
+    "blue": (Color.DEEP_BLUE, Color.BLUE),
+}
+
+
+def _flag_items(rows, cols, count, *, color, seed, **_kw):
+    """Thirteen stripes and a starred canton, rippling across the columns."""
+    frames = []
+    for t in range(count):
+        cells = _blank(rows, cols, color=color, fg=Color.BLACK, bg=Color.DEEP_BLUE)
+        if not color:
+            cells = _blank(rows, cols, color=False)
+        for y in range(rows):
+            for x in range(0 if y else 1, cols):
+                kind, crest, ch = _flag_cell(
+                    x, y, t, rows, cols, seed=seed, count=count)
+                if not color:
+                    _put(cells, cols, y, x, ch)
+                    continue
+                if kind == "star":
+                    _put(cells, cols, y, x, "*",
+                         Color.TRUE_WHITE if crest else Color.WHITE, clear_bg=True)
+                    continue
+                if kind == "sky":
+                    _put(cells, cols, y, x, " ", Color.BLACK, Color.DEEP_BLUE)
+                    continue
+                _put(cells, cols, y, x, " ", Color.BLACK, _FLAG_BG[kind][1 if crest else 0])
+        _stamp(cells, cols, "FLAG", color)
+        frames.append([_paint(cells, color=color)])
+    return frames
+
+
+_MESSAGES = (
+    "   THE SCREEN IS RESTING     THE HOST IS NOT     ",
+    "   FLYING TOASTERS ON A 3270     FISH IN THE BUFFER     ",
+    "   THIRTEEN STRIPES AND A CANTON OF STARS     ",
+    "   GREETINGS FROM THE GLASS     PF3 WAKES THE GALLERY     ",
+)
+
+
+def _message_items(rows, cols, count, *, color, seed, **_kw):
+    """Four coloured lines of the effects marquee, each at its own speed."""
+    hues = (Color.YELLOW, Color.TURQUOISE, Color.PINK, Color.PALE_GREEN)
+    width = max(1, cols - 4)
+    cycles = []
+    gap = max(2, (rows - 3) // len(_MESSAGES))
+    for i, text in enumerate(_MESSAGES):
+        row = 2 + i * gap
+        if row >= rows - 1:
+            break
+        cycles.append(marquee(
+            row, 1, width, text,
+            color=_hue(color, hues[i % len(hues)]),
+            intensity=DisplayIntensity.HIGH))
+    if not cycles:
+        cycles.append(marquee(
+            0, 1, width, _MESSAGES[0],
+            color=_hue(color, Color.YELLOW),
+            intensity=DisplayIntensity.HIGH))
+    frames = []
+    for t in range(count):
+        items = [Text(
+            0, 1, "MESSAGES", DisplayIntensity.HIGH,
+            color=_hue(color, Color.WHITE))]
+        for i, cycle in enumerate(cycles):
+            items.append(cycle[(t * (i + 1) + seed) % len(cycle)])
+        frames.append(items)
     return frames
 
 

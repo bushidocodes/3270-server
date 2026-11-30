@@ -1,11 +1,12 @@
 <!DOCTYPE DM SYSTEM>
 <!-- Demoscene gallery. Option 5 of z/OS User Applications (Primary Option Menu
-     option 13). Each choice plays one intro, which loops until PF3. PF3 on
-     this panel returns to z/OS User Applications. WIDTH/DEPTH FIT lays the
-     menu out on the terminal's addressable canvas, so a model 4/5 uses
-     Erase/Write Alternate. Model 2 stays the 24x80 default. -->
+     option 13). Each choice plays one intro, which loops until PF3. Choices
+     8-13 are the After Dark set. PF3 on this panel returns to z/OS User
+     Applications. WIDTH/DEPTH FIT lays the menu out on the terminal's
+     addressable canvas, so a model 4/5 uses Erase/Write Alternate. Model 2
+     stays the 24x80 default. -->
 <panel name="demo" width="FIT" depth="FIT" cursor="ZCMD">DEMO Gallery
-  <topinst>Seven intros. Each one loops until PF3.</topinst>
+  <topinst>Each loops until PF3. After Dark starts at 8.</topinst>
   <cmdarea entwidth="12">Option ===></cmdarea>
 
   <selfld type="menu">
@@ -15,7 +16,14 @@
     <choice>Scroller        Big-letter cracktro marquee</choice>
     <choice>Fire            Heat rising off the bottom row</choice>
     <choice>Boot            Fake IPL, then a greetings window</choice>
-    <choice>Finale          Every intro, joined by a transition</choice>
+    <choice>Finale          The six intros, joined by a transition</choice>
+    <chdiv type="text">After Dark</chdiv>
+    <choice>Toasters        Winged toasters and toast drifting past</choice>
+    <choice>Fish            An aquarium of fish, bubbles, and seaweed</choice>
+    <choice>Night           A skyline, twinkling windows, a shooting star</choice>
+    <choice>Warp            Stars streaming outward from the centre</choice>
+    <choice>Flag            Waving flag, thirteen stripes and a canton</choice>
+    <choice>Messages        A scrolling text marquee</choice>
   </selfld>
 
   <botinst>PF3 returns to z/OS User Applications.</botinst>

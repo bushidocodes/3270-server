@@ -1965,3 +1965,63 @@ def test_s3270_demo_gallery_loops_and_pf3_returns_to_zuser():
     after = screens[screens.index(played[-1]) + 1:]
     assert any("DEMO Gallery" in s for s in after), after
     assert any("z/OS User Applications" in s for s in after), after
+
+
+def _play_saver(option, label, marker):
+    """Open 13.5, play one screensaver, and return the Ascii screens and trace."""
+    from demo import TARGET_FPS, _FRAMES, resolve_intro
+
+    pause = int(_FRAMES[resolve_intro(option)] / TARGET_FPS) + 2
+    port = _serve_one_client()
+    out, trace = _drive_traced(port, [
+        "Wait(20,InputField)",
+        "String(IBMUSER)", "Tab()", "String(SYS1)", "Enter()",
+        "Wait(20,Output)",
+        "String(13)", "Enter()",
+        "Wait(10,Output)",
+        "String(5)", "Enter()",
+        "Wait(10,Output)",
+        "Ascii()",
+        f"String({option})", "Enter()",
+        f"Wait({pause},Seconds)",
+        "Ascii()",
+        "Wait(1,Seconds)",
+        "Ascii()",
+        "PF(3)",
+        "Wait(10,Output)",
+        "Ascii()",
+        "PF(3)",
+        "Wait(10,Output)",
+        "Ascii()",
+        "Quit()",
+    ])
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2500:]
+    assert "Data stream error" not in trace
+    results = _action_results(out)
+    screens = [text for text, _status, outcome in results if outcome == "ok" and text]
+    gallery = next(s for s in screens if "DEMO Gallery" in s)
+    assert "After Dark" in gallery
+    assert label in gallery
+    played = [s for s in screens if marker in s and "DEMO Gallery" not in s]
+    assert len(played) >= 2, screens
+    assert played[0] != played[1]
+    after = screens[screens.index(played[-1]) + 1:]
+    assert any("DEMO Gallery" in s for s in after), after
+    assert any("z/OS User Applications" in s for s in after), after
+    return played
+
+
+def test_s3270_toasters_loop_until_pf3():
+    """Option 8 keeps the toasters moving, and PF3 returns to the gallery.
+
+    Skipped when no s3270/ws3270 is installed.
+    """
+    _require_emulator()
+    _play_saver("8", "Toasters", "TOASTERS")
+
+
+def test_s3270_flag_shows_stars_and_pf3_returns():
+    """FLAG loops a starred canton until PF3. Skipped with no emulator."""
+    _require_emulator()
+    played = _play_saver("FLAG", "Flag", "FLAG")
+    assert any("*" in screen for screen in played), played[0][:400]
