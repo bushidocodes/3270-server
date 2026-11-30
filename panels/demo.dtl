@@ -1,0 +1,28 @@
+<!DOCTYPE DM SYSTEM>
+<!-- Demoscene gallery. Type DEMO on the ISPF option line (the bundled menu is
+     unchanged; the session recognises the command, the same way as EFFECTS).
+     Each choice plays one intro. PF3 returns here; PF3 again returns to the
+     Primary Option Menu. WIDTH/DEPTH FIT lays the menu out on the terminal's
+     addressable canvas, so a model 4/5 uses Erase/Write Alternate. Model 2
+     stays the 24x80 default. -->
+<panel name="demo" width="FIT" depth="FIT" cursor="ZCMD">DEMO Gallery
+  <topinst>Seven intros on the glass. Pick a number. PF3 returns here.</topinst>
+  <cmdarea entwidth="12">Option ===></cmdarea>
+
+  <selfld type="menu">
+    <choice>Copper          Rainbow bars and a sine-wave scroller</choice>
+    <choice>Plasma          Full-screen colour plasma</choice>
+    <choice>Starfield       Depth-cued stars coming at the glass</choice>
+    <choice>Scroller        Big-letter cracktro marquee</choice>
+    <choice>Fire            Heat rising off the bottom row</choice>
+    <choice>Boot            Fake IPL, then a greetings window</choice>
+    <choice>Finale          Every intro, joined by a transition</choice>
+  </selfld>
+
+  <botinst>PF3 returns to the Primary Option Menu.</botinst>
+
+  <keyl name="DEMOKEYS">
+    <keyi key="PF3" cmd="EXIT">Return</keyi>
+    <keyi key="PF15" cmd="EXIT">Return</keyi>
+  </keyl>
+</panel>

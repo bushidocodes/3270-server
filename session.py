@@ -40,6 +40,7 @@ from ds3270 import (
 )
 from screen import Color, Field, Highlight, Screen, Text, with_keyboard_restore
 from dtl import load_panel, load_message_member
+from demo import TARGET_FPS, intro_frames, resolve_intro
 from effects import addressable_canvas, attention_frames, demo_frames, frame_window
 
 
@@ -381,6 +382,7 @@ def _library_members():
         "command": "TSO Command Shell",
         "dlgtest": "Dialog Test - Variables",
         "effects": "Effects demo",
+        "demo": "Demoscene gallery",
         "popup": "WINDOW=YES pop-up",
         "tabtest": "Dialog Test - Table Input",
         "memlist": "Library - Member List",
@@ -1040,6 +1042,62 @@ def _show_popup(transport, ctx: SessionContext = None):
             return (named.get("reply") or "").strip()
 
 
+def _show_demo(transport, ctx: SessionContext = None):
+    """Open the demoscene gallery and play the intro the user picks.
+
+    DEMO typed on the ISPF option line is a session command, like EFFECTS.
+    The gallery panel is WIDTH/DEPTH FIT, so it uses the addressable canvas
+    (Erase/Write Alternate on a model 4/5). Choosing 1-7 — or the choice's
+    keyword — plays that intro at :data:`demo.TARGET_FPS`. The keyboard stays
+    locked until the last frame. PF3 returns to the gallery; Enter plays the
+    intro again. PF3 on the gallery returns to the Primary Option Menu.
+    """
+    model = ctx.model if ctx is not None else None
+    rows, cols = addressable_canvas(model)
+    color = bool(ctx is not None and ctx.color)
+    bgcolor = bool(getattr(model, "background_color", False))
+    message = None
+    while True:
+        screen = load_panel("demo", fit_rows=rows, fit_cols=cols)
+        if message:
+            screen.add(Text(
+                max(0, screen.depth - 1), 1, message[:max(1, cols - 3)],
+                DisplayIntensity.HIGH, color=Color.RED if color else None))
+            message = None
+        _send_screen(transport, screen, color=color, ctx=ctx)
+        result = transport.read_input()
+        if result is None:
+            return
+        aid, fields, cursor = result
+        aid_str = aid_to_string(aid)
+        if screen.command_for(aid_str) in _LEAVE_COMMANDS:
+            return
+        option = (screen.command_value(fields) or "").strip().upper()
+        if not option and _is_cursor_select(aid_str):
+            picked = screen.selection_at(cursor)
+            option = picked.strip().upper() if picked else ""
+        key = resolve_intro(option)
+        if key is None:
+            message = f"INVALID OPTION: {option}" if option else None
+            continue
+        _play_intro(transport, key, model, color=color, bgcolor=bgcolor, ctx=ctx)
+        while True:
+            result = transport.read_input()
+            if result is None:
+                return
+            aid, _fields, _cursor = result
+            if screen.command_for(aid_to_string(aid)) in _LEAVE_COMMANDS:
+                break
+            _play_intro(transport, key, model, color=color, bgcolor=bgcolor,
+                        ctx=ctx)
+
+
+def _play_intro(transport, key, model, *, color, bgcolor, ctx):
+    frames = intro_frames(
+        key, model, color=color, bgcolor=bgcolor, session=ctx, seed=1)
+    play_frames(transport, frames, fps=TARGET_FPS)
+
+
 def _show_effects(transport, ctx: SessionContext = None):
     """Play the effects demo and wait for PF3.
 
@@ -1195,6 +1253,12 @@ def run(transport, model=None, ctx: SessionContext = None):
                 # A session command, not a bundled-menu choice. The demo plays
                 # and this loop repaints the menu when it returns.
                 _show_effects(transport, ctx=ctx)
+                short_msg = None
+                continue
+            if option == "DEMO":
+                # A session command, like EFFECTS. The gallery plays on the
+                # addressable canvas and this loop repaints the menu after it.
+                _show_demo(transport, ctx=ctx)
                 short_msg = None
                 continue
             if option == "POPUP":

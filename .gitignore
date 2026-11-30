@@ -24,3 +24,6 @@ build/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local capture from scripts/record-demo.sh (do not commit the video)
+demo-gallery.mp4
