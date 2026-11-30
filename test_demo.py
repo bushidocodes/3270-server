@@ -1,4 +1,4 @@
-"""Demoscene gallery frame generation (#424, #430).
+"""Demoscene gallery frame generation (#424, #430, #431).
 
 The intros are pure functions of the terminal, the colour flags, and a seed.
 The same seed is the same bytes. A colour terminal with background support
@@ -9,7 +9,22 @@ gallery as option 13 then 5. The frame timer is a fake. A transport with
 without it play one cycle.
 """
 import session
-from demo import INTROS, TARGET_FPS, intro_frames, resolve_intro
+from demo import (
+    INTROS,
+    TARGET_FPS,
+    _bubble_row,
+    _fish_col,
+    _flag_cell,
+    _flag_geom,
+    _flag_shift,
+    _flyer_pos,
+    _shooting_star,
+    _stripe_index,
+    _warp_point,
+    _window_lit,
+    intro_frames,
+    resolve_intro,
+)
 from ds3270 import SessionContext, encode_pack_addr, to_ebcdic
 from dtl import load_panel
 from screen import (
@@ -19,6 +34,7 @@ from screen import (
     MF,
     SA,
     SBA,
+    SFE,
     XA_BACKGROUND,
     Color,
 )
@@ -345,3 +361,227 @@ def test_clear_or_pa_or_disconnect_ends_the_intro(monkeypatch):
                  if to_ebcdic("DEMO Gallery") in rec]
     assert len(galleries) == 1
     assert to_ebcdic("COPPER") in transport.sent[galleries[0] + 1]
+
+
+_SAVERS = (
+    ("8", "TOASTERS"),
+    ("9", "FISH"),
+    ("10", "NIGHT"),
+    ("11", "WARP"),
+    ("12", "FLAG"),
+    ("13", "MESSAGES"),
+)
+
+
+def test_after_dark_entries_are_on_the_gallery():
+    """Options 8-13 are the screensaver set, and the menu still fits model 2."""
+    screen = load_panel("demo", fit_rows=24, fit_cols=80)
+    assert [key for key, _name, _title in INTROS] == list(screen.selections)
+    for key, name in _SAVERS:
+        assert screen.selections[key].upper() == name
+        assert resolve_intro(name.lower()) == key
+        assert resolve_intro(key) == key
+    text = " ".join(getattr(item, "text", "") or "" for item in screen.items)
+    assert "After Dark" in text
+    assert "Toasters" in text and "Flag" in text
+    assert max(item.row for item in screen.items) < screen.depth
+
+
+def test_after_dark_frames_degrade_and_stay_in_budget():
+    """Mono model 2 has no extended colour. Model 4/5 use the alternate canvas.
+
+    A colour frame stays under 16 KB, including the 27x132 flag.
+    """
+    mono_model = parse_terminal_type("IBM-3278-2")
+    model4 = parse_terminal_type("IBM-3279-4-E")
+    model5 = parse_terminal_type("IBM-3279-5-E")
+    for key, label in _SAVERS:
+        frames = intro_frames(key, mono_model, color=False, seed=1)
+        assert frames == intro_frames(key, mono_model, color=False, seed=1)
+        assert frames != intro_frames(key, mono_model, color=False, seed=2)
+        assert any(frame != frames[0] for frame in frames[1:])
+        assert frames[0][0] == ERASE_WRITE
+        assert all(frame[0] != ERASE_WRITE_ALTERNATE for frame in frames)
+        body = _body(frames)
+        assert SA not in body and MF not in body and SFE not in body
+        assert to_ebcdic(label) in body
+        assert bytes([SBA]) + encode_pack_addr(40, 0, 80) not in body
+        for frame in frames:
+            _bare_iac(frame)
+        wide = intro_frames(key, model4, color=True, bgcolor=True, seed=1)
+        assert wide[0][0] == ERASE_WRITE_ALTERNATE
+        big = intro_frames(key, model5, color=True, bgcolor=True, seed=1)
+        assert big[0][0] == ERASE_WRITE_ALTERNATE
+        assert all(len(frame) < 16 * 1024 for frame in wide)
+        assert all(len(frame) < 16 * 1024 for frame in big)
+
+
+def test_toasters_drift_down_left_and_the_toast_is_an_apl_block():
+    assert _flyer_pos(40, 10, 1, 0, 80, 24, 6, 4) == (34, 6)
+    assert _flyer_pos(40, 10, 1, 1, 80, 24, 6, 4) == (33, 7)
+    slow = _flyer_pos(40, 10, 1, 5, 80, 24, 6, 4)
+    fast = _flyer_pos(40, 10, 3, 5, 80, 24, 6, 4)
+    assert fast[0] < slow[0] and fast[1] > slow[1]
+    color = intro_frames("8", None, color=True, bgcolor=True, seed=1)
+    first = _unescape(color[0])
+    assert bytes([GE, 0x95]) in first
+    assert SFE in first
+    assert to_ebcdic("TOASTERS") in first
+    mono = _unescape(intro_frames("8", None, color=False, seed=1)[0])
+    assert bytes([GE, 0x95]) in mono
+    assert SFE not in mono and SA not in mono
+
+
+def test_fish_swim_both_ways_and_bubbles_rise():
+    assert _fish_col(10, 1, 2, 1, 80, 3) - _fish_col(10, 1, 2, 0, 80, 3) == 2
+    assert _fish_col(20, -1, 1, 1, 80, 4) - _fish_col(20, -1, 1, 0, 80, 4) == -1
+    assert _bubble_row(1, 1, 24, 1) == _bubble_row(1, 0, 24, 1) - 1
+    assert min(_bubble_row(1, t, 24, 1) for t in range(30)) == 1
+    body = _body(intro_frames("9", None, color=True, bgcolor=True, seed=1))
+    assert bytes([XA_BACKGROUND, Color.BLUE.value]) in body
+    assert to_ebcdic("FISH") in body
+    assert to_ebcdic("><>") in body
+
+
+def test_night_windows_twinkle_and_a_star_shoots():
+    assert {_window_lit(2, 4, t, 1) for t in range(15)} == {True, False}
+    first = _shooting_star(0, 0, 80, 24)
+    second = _shooting_star(1, 0, 80, 24)
+    assert first and second
+    assert second[0][1] > first[0][1] and second[0][0] > first[0][0]
+    assert _shooting_star(8, 0, 80, 24) == []
+    body = _body(intro_frames("10", None, color=True, bgcolor=True, seed=1))
+    assert bytes([XA_BACKGROUND, Color.YELLOW.value]) in body
+    assert bytes([XA_BACKGROUND, Color.DEEP_BLUE.value]) in body
+    assert to_ebcdic("NIGHT") in body
+
+
+def test_warp_stars_stream_out_from_the_centre():
+    far = _warp_point(0.4, -0.25, 0.9, 80, 24)
+    near = _warp_point(0.4, -0.25, 0.25, 80, 24)
+    assert abs(near[0] - 40) > abs(far[0] - 40)
+    assert abs(near[1] - 12) > abs(far[1] - 12)
+    frames = intro_frames("11", None, color=True, bgcolor=True, seed=1)
+    assert to_ebcdic("WARP") in _body(frames)
+    assert to_ebcdic("*") in _unescape(frames[0])
+
+
+def test_flag_has_thirteen_stripes_a_starry_canton_and_a_ripple():
+    for rows, cols in ((24, 80), (43, 80), (27, 132)):
+        top, _left, height, _width, canton_h, _canton_w, stripe_h = _flag_geom(rows, cols)
+        assert top == 1
+        ids = [_stripe_index(fy, height) for fy in range(height)]
+        assert set(ids) == set(range(13))
+        assert ids == sorted(ids)
+        assert canton_h == (height * 7) // 13
+        assert stripe_h == max(1, height // 13)
+        bands = []
+        for stripe in ids:
+            if not bands or bands[-1] != stripe:
+                bands.append(stripe)
+        assert bands == list(range(13))
+
+    rows, cols, count, seed = 24, 80, 32, 1
+    top, _left, height, _width, _canton_h, canton_w, _stripe_h = _flag_geom(rows, cols)
+    found = False
+    for t in range(count):
+        for col in range(canton_w + 1, cols, 4):
+            if _flag_shift(col, t, rows, cols, seed=seed, count=count) != 0:
+                continue
+            kinds = []
+            for row in range(top, top + height):
+                kind, _crest, _ch = _flag_cell(
+                    col, row, t, rows, cols, seed=seed, count=count)
+                if not kinds or kinds[-1] != kind:
+                    kinds.append(kind)
+            assert kinds == ["red", "white"] * 6 + ["red"], kinds
+            found = True
+            break
+        if found:
+            break
+    assert found
+
+    stars = []
+    for row in range(rows):
+        for col in range(cols):
+            kind, _crest, ch = _flag_cell(
+                col, row, 0, rows, cols, seed=seed, count=count)
+            if kind == "star":
+                assert ch == "*"
+                assert col < canton_w
+                stars.append((col, row))
+    assert len(stars) >= 10
+
+    changed = False
+    for t in range(1, count):
+        for row in range(top, top + height):
+            for col in range(canton_w + 1, cols, 4):
+                a = _flag_cell(col, row, 0, rows, cols, seed=seed, count=count)[0]
+                b = _flag_cell(col, row, t, rows, cols, seed=seed, count=count)[0]
+                if a != b and {a, b} <= {"red", "white"}:
+                    changed = True
+                    break
+            if changed:
+                break
+        if changed:
+            break
+    assert changed
+
+    body = _body(intro_frames("12", None, color=True, bgcolor=True, seed=1))
+    for hue in (Color.RED, Color.WHITE, Color.DEEP_BLUE, Color.ORANGE, Color.BLUE):
+        assert bytes([XA_BACKGROUND, hue.value]) in body, hue
+    assert to_ebcdic("FLAG") in body and to_ebcdic("*") in body
+    mono = _body(intro_frames("12", None, color=False, seed=1))
+    assert SA not in mono
+    assert to_ebcdic("#") in mono and to_ebcdic("=") in mono and to_ebcdic("*") in mono
+
+
+def test_messages_marquee_scrolls():
+    frames = intro_frames("13", None, color=True, bgcolor=False, seed=1)
+    body = _body(frames)
+    assert to_ebcdic("MESSAGES") in body
+    assert to_ebcdic("THE SCREEN IS RESTING") in body
+    assert to_ebcdic("PF3 WAKES THE GALLERY") in body
+    assert SA in _unescape(frames[0])
+    assert frames[0] != frames[1]
+    mono = intro_frames("13", None, color=False, seed=1)
+    assert SA not in _body(mono)
+    assert to_ebcdic("THIRTEEN STRIPES") in _body(mono)
+
+
+def test_saver_plays_and_clear_or_disconnect_leaves_cleanly(monkeypatch):
+    """A keyword plays one cycle. Clear and PA1 return; a disconnect does not."""
+    _no_frame_delay(monkeypatch)
+    _addr, replies = _gallery_path("FLAG")
+    transport = FakeTransport(replies + [
+        (PF3, {}, 0), (PF3, {}, 0), (ENTER, {ISPF_OPTION_ADDR: "X"}, 0),
+    ])
+    session.run(transport, ctx=SessionContext())
+    galleries = [i for i, rec in enumerate(transport.sent)
+                 if to_ebcdic("DEMO Gallery") in rec]
+    assert len(galleries) >= 2
+    assert to_ebcdic("After Dark") in transport.sent[galleries[0]]
+    assert to_ebcdic("FLAG") in transport.sent[galleries[0] + 1]
+    assert to_ebcdic("z/OS User Applications") in transport.sent[galleries[1] + 1]
+
+    for aid in (0x6D, 0x6C):  # Clear, PA1
+        _addr, replies = _gallery_path("8")
+        transport = _PollingTransport(
+            replies + [(PF3, {}, 0), (PF3, {}, 0),
+                       (ENTER, {ISPF_OPTION_ADDR: "X"}, 0)],
+            ["quiet", "quiet", (aid, {}, 0)])
+        session.run(transport, ctx=SessionContext())
+        galleries = [i for i, rec in enumerate(transport.sent)
+                     if to_ebcdic("DEMO Gallery") in rec]
+        intro = transport.sent[galleries[0] + 1:galleries[1]]
+        assert len(intro) == 3
+        assert to_ebcdic("TOASTERS") in intro[0]
+        assert to_ebcdic("z/OS User Applications") in transport.sent[galleries[1] + 1]
+
+    _addr, replies = _gallery_path("12")
+    transport = _PollingTransport(replies, ["quiet", None])
+    session.run(transport, ctx=SessionContext())
+    galleries = [i for i, rec in enumerate(transport.sent)
+                 if to_ebcdic("DEMO Gallery") in rec]
+    assert len(galleries) == 1
+    assert to_ebcdic("FLAG") in transport.sent[galleries[0] + 1]

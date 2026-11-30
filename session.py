@@ -1110,7 +1110,7 @@ def _show_demo(transport, ctx: SessionContext = None):
     This is option 5 of z/OS User Applications (Primary Option Menu option
     13), not a session command. The gallery panel is WIDTH/DEPTH FIT, so it
     uses the addressable canvas (Erase/Write Alternate on a model 4/5).
-    Choosing 1-7 — or the choice's keyword — plays that intro at
+    Choosing 1-13 — or the choice's keyword — plays that intro at
     :data:`demo.TARGET_FPS` and loops it until PF3, Clear, or a PA key.
     PF3 on the gallery returns to the caller (the user-applications menu).
 
