@@ -114,13 +114,26 @@ def _drive(port, actions, model="2", tls=False, noverify=False):
     return proc.stdout + proc.stderr
 
 
-def _drive_traced(port, actions, model="2", basic=False, charset=None, extra=None):
+def _drive_traced(port, actions, model="2", basic=False, charset=None, extra=None,
+                  wait="inputfield"):
     """Like :func:`_drive`, but also captures the emulator's protocol trace and
     returns ``(output, trace_text)``. The trace records exactly what the emulator
     SENT and RCVD on the wire, so assertions on it are deterministic — unlike
     ``Ascii()`` screen dumps, which race the emulator's own screen rendering.
     ``basic`` forces the basic-TN3270 (``N:``) path; ``charset`` sets the host code
-    page (``-charset``, e.g. ``"german"`` → the terminal reports CPGID 273)."""
+    page (``-charset``, e.g. ``"german"`` → the terminal reports CPGID 273).
+
+    ``wait`` is the startup sync. ``inputfield`` (the default) puts the hostname
+    on the command line, and s3270 runs ``Wait(InputField)`` before the script.
+    ``output`` connects from the script instead: ``Connect`` returns when the
+    first 3270 Write arrives, which is the screen under test. A screen with no
+    unprotected field never satisfies the input-field wait, so that wait ends
+    only when the server's recv timeout closes the socket."""
+    if wait not in ("inputfield", "output"):
+        raise ValueError(f"unknown s3270 wait mode {wait!r}")
+    host = _host_arg(port, basic=basic)
+    if wait == "output":
+        actions = [f"Connect({host})", *actions]
     with tempfile.NamedTemporaryFile(
             prefix="ws3270-", suffix=".trace", delete=False) as tf:
         trace_path = tf.name
@@ -131,7 +144,8 @@ def _drive_traced(port, actions, model="2", basic=False, charset=None, extra=Non
             cmd += ["-charset", charset]
         if extra:
             cmd += list(extra)
-        cmd.append(_host_arg(port, basic=basic))
+        if wait == "inputfield":
+            cmd.append(host)
         try:
             proc = subprocess.run(
                 cmd, input=script, capture_output=True, text=True,
@@ -1581,7 +1595,7 @@ def test_s3270_page_flip_uses_ewa_on_model_3():
         "Wait(5,Output)",
         "Ascii()",
         "Quit()",
-    ], model="3")
+    ], model="3", wait="output")
     thread.join(5)
     assert not errors, errors
     assert "Data stream error" not in trace
@@ -1601,7 +1615,7 @@ def test_s3270_page_flip_on_model_2_is_erase_write():
         "Wait(5,Output)",
         "Ascii()",
         "Quit()",
-    ], model="2")
+    ], model="2", wait="output")
     thread.join(5)
     assert not errors, errors
     assert "Data stream error" not in trace
@@ -1642,7 +1656,7 @@ def _drive_fit(model, extra=None):
         "Wait(5,Output)",
         "Ascii()",
         "Quit()",
-    ], model=model, extra=extra)
+    ], model=model, extra=extra, wait="output")
     thread.join(5)
     return out, trace, errors
 
