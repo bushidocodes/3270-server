@@ -1912,41 +1912,56 @@ def test_s3270_split_view_updates_one_pane_and_leaves_the_other():
     assert "WriteStructuredField" not in trace
 
 
-def test_s3270_demo_gallery_plays_one_intro_and_pf3_returns():
-    """DEMO opens the gallery, one intro plays, and PF3 steps back out.
+def test_s3270_demo_gallery_loops_and_pf3_returns_to_zuser():
+    """Option 13 then 5 opens the gallery, and copper is still moving later.
 
-    Log on, type DEMO, choose copper (option 1), and wait until the keyboard
-    unlocks. The glass shows the copper label and the sprite. PF3 returns to
-    the gallery; PF3 again returns to the Primary Option Menu. Skipped when
-    no s3270/ws3270 is installed. The intro is a few seconds at the gallery's
-    10 fps, so this stays a single short smoke test.
+    Log on, open z/OS User Applications, open the gallery, and start copper.
+    The keyboard unlocks on the first frame. After longer than one cycle the
+    glass is still the intro, and a second snapshot differs from the first,
+    so it looped instead of stopping on the gallery. PF3 returns to the
+    gallery; PF3 again returns to z/OS User Applications. Skipped when no
+    s3270/ws3270 is installed.
     """
     _require_emulator()
+    from demo import TARGET_FPS, _FRAMES
+
+    # Longer than one copper cycle, plus a little for the first frame that
+    # Enter() already waited out.
+    pause = int(_FRAMES["1"] / TARGET_FPS) + 2
     port = _serve_one_client()
     out, trace = _drive_traced(port, [
         "Wait(20,InputField)",
         "String(IBMUSER)", "Tab()", "String(SYS1)", "Enter()",
         "Wait(20,Output)",
-        "String(DEMO)", "Enter()",
+        "String(13)", "Enter()",
         "Wait(10,Output)",
-        "String(1)", "Enter()",
-        "Wait(20,Unlock)",
+        "String(5)", "Enter()",
+        "Wait(10,Output)",
+        "Ascii()",                 # the gallery, before the intro
+        "String(1)", "Enter()",    # returns when the first frame unlocks
+        f"Wait({pause},Seconds)",
+        "Ascii()",
+        "Wait(1,Seconds)",
         "Ascii()",
         "PF(3)",
         "Wait(10,Output)",
-        "Ascii()",
+        "Ascii()",                 # gallery again
         "PF(3)",
         "Wait(10,Output)",
-        "Ascii()",
+        "Ascii()",                 # z/OS User Applications
         "Quit()",
     ])
-    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2500:]
     assert "Data stream error" not in trace
 
-    copper = out.find("COPPER")
-    gallery = out.find("DEMO Gallery", copper if copper != -1 else 0)
-    menu = out.find("ISPF Primary Option Menu", gallery if gallery != -1 else 0)
-    assert copper != -1 and gallery != -1 and menu != -1, out[-2500:]
-    assert copper < gallery < menu
-    assert "<*>" in out[copper:gallery], out[copper:gallery][-1500:]
-    assert "RepeatToAddress" in trace or "GraphicEscape" in trace
+    results = _action_results(out)
+    screens = [text for text, _status, outcome in results if outcome == "ok" and text]
+    gallery = next(s for s in screens if "DEMO Gallery" in s)
+    assert "Demoscene" in gallery or "1" in gallery
+    played = [s for s in screens if "COPPER" in s and "DEMO Gallery" not in s]
+    assert len(played) >= 2, screens
+    assert played[0] != played[1]
+    assert "<*>" in played[0] or "<*>" in played[1]
+    after = screens[screens.index(played[-1]) + 1:]
+    assert any("DEMO Gallery" in s for s in after), after
+    assert any("z/OS User Applications" in s for s in after), after

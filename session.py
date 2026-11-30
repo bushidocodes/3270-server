@@ -18,7 +18,11 @@ actually perform at the seam, no more:
   propagates out of it as the protocol layer's session-teardown exception,
   unwinding every nested panel loop at once — this module never catches it.
   ``drain_responses()``, when present, consumes TN3270E RESPONSE acks between
-  animation frames without reading an AID.
+  animation frames without reading an AID. ``poll_input()``, when present,
+  is the non-blocking read the demoscene loop uses between frames:
+  ``("quiet",)`` when nothing is waiting, ``("input", aid, fields, cursor)``
+  for an AID, ``("defer",)`` for a SYSREQ/ATTN left queued, or ``("eof",)``
+  on disconnect.
 
 The real transport (:class:`server.SocketTransport`) wraps the negotiated
 socket — plain, TLS-wrapped, or a TN3270EStream — and :func:`server.handle_client`
@@ -29,6 +33,7 @@ application with an in-memory fake transport instead: no sockets, no emulator
 but never ``socket``, ``ssl``, or :mod:`server`.
 """
 import binascii
+import os
 import time
 from datetime import datetime
 
@@ -983,6 +988,8 @@ _SELECTION_HANDLERS = {
     "sclm":       _submenu("sclm"),
     "zsystem":    _submenu("zsystem"),
     "zuser":      _submenu("zuser"),
+    # Option 5 of z/OS User Applications. PF3 in the gallery returns here.
+    "demo":       lambda cs, ctx=None, **kw: _show_demo(cs, ctx=ctx),
 }
 
 
@@ -1042,15 +1049,76 @@ def _show_popup(transport, ctx: SessionContext = None):
             return (named.get("reply") or "").strip()
 
 
+# Clear and the PA keys carry no field data. They end an intro the same way
+# PF3 does, so the loop never sits on a locked keyboard waiting for a key
+# that will not come as a field AID.
+_INTRO_INTERRUPT = {"Clear", "PA1", "PA2", "PA3"}
+
+
+def _stops_intro(screen, aid):
+    """PF3/PF15, Clear, or a PA key leaves the intro for the gallery."""
+    name = aid_to_string(aid)
+    if name in _INTRO_INTERRUPT:
+        return True
+    return screen.command_for(name) in _LEAVE_COMMANDS
+
+
+def _poll_intro(transport, screen):
+    """One non-blocking read while an intro is on the glass.
+
+    ``quiet`` means keep playing. ``stop`` is an interrupt AID. ``eof`` is a
+    disconnect. ``defer`` is SYSREQ/ATTN, left queued for the next blocking
+    read. Any other AID (Enter, a function key that is not EXIT) is consumed
+    and ignored so the picture keeps moving.
+    """
+    polled = transport.poll_input()
+    if not polled or polled[0] == "eof":
+        return "eof"
+    kind = polled[0]
+    if kind in ("quiet", "defer"):
+        return kind
+    if kind == "input" and _stops_intro(screen, polled[1]):
+        return "stop"
+    return "quiet"
+
+
+def _loop_frames(transport, frames, screen):
+    """Play ``frames`` from the top, over and over, until an interrupt AID.
+
+    Every record restores the keyboard and grants the TN3270E send turn, and
+    the transport is polled after each one, so PF3 lands on the next frame
+    instead of at the end of a cycle. The opening Erase/Write is part of the
+    cycle: it is one update, so a full-screen intro does not flash the menu
+    when it wraps.
+    """
+    delay = (1.0 / TARGET_FPS) if TARGET_FPS else 0.0
+    while True:
+        for frame in frames:
+            data = with_keyboard_restore(frame, True)
+            print("TX:", binascii.hexlify(data))
+            _send_record(transport, data, send_data=True)
+            kind = _poll_intro(transport, screen)
+            if kind != "quiet":
+                return kind
+            if delay:
+                time.sleep(delay)
+
+
 def _show_demo(transport, ctx: SessionContext = None):
     """Open the demoscene gallery and play the intro the user picks.
 
-    DEMO typed on the ISPF option line is a session command, like EFFECTS.
-    The gallery panel is WIDTH/DEPTH FIT, so it uses the addressable canvas
-    (Erase/Write Alternate on a model 4/5). Choosing 1-7 — or the choice's
-    keyword — plays that intro at :data:`demo.TARGET_FPS`. The keyboard stays
-    locked until the last frame. PF3 returns to the gallery; Enter plays the
-    intro again. PF3 on the gallery returns to the Primary Option Menu.
+    This is option 5 of z/OS User Applications (Primary Option Menu option
+    13), not a session command. The gallery panel is WIDTH/DEPTH FIT, so it
+    uses the addressable canvas (Erase/Write Alternate on a model 4/5).
+    Choosing 1-7 — or the choice's keyword — plays that intro at
+    :data:`demo.TARGET_FPS` and loops it until PF3, Clear, or a PA key.
+    PF3 on the gallery returns to the caller (the user-applications menu).
+
+    ``DEMO_PLAY_ONCE=1``, or a transport with no ``poll_input``, plays one
+    cycle with the keyboard locked until the last frame and then waits: the
+    same interrupt keys return to the gallery, and any other AID plays the
+    intro again. The recording script does not need the flag; it presses PF3
+    after a fixed time while the loop is running.
     """
     model = ctx.model if ctx is not None else None
     rows, cols = addressable_canvas(model)
@@ -1080,22 +1148,41 @@ def _show_demo(transport, ctx: SessionContext = None):
         if key is None:
             message = f"INVALID OPTION: {option}" if option else None
             continue
-        _play_intro(transport, key, model, color=color, bgcolor=bgcolor, ctx=ctx)
+        status = _play_intro(
+            transport, key, model, color=color, bgcolor=bgcolor, ctx=ctx,
+            screen=screen)
+        if status == "eof":
+            return
+        if status != "once":
+            # "stop" redraws the gallery. "defer" leaves SYSREQ/ATTN queued
+            # for the read above on the next pass.
+            continue
         while True:
             result = transport.read_input()
             if result is None:
                 return
             aid, _fields, _cursor = result
-            if screen.command_for(aid_to_string(aid)) in _LEAVE_COMMANDS:
+            if _stops_intro(screen, aid):
                 break
-            _play_intro(transport, key, model, color=color, bgcolor=bgcolor,
-                        ctx=ctx)
+            status = _play_intro(
+                transport, key, model, color=color, bgcolor=bgcolor, ctx=ctx,
+                screen=screen)
+            if status == "eof":
+                return
+            if status != "once":
+                break
 
 
-def _play_intro(transport, key, model, *, color, bgcolor, ctx):
+def _play_intro(transport, key, model, *, color, bgcolor, ctx, screen):
+    """Play intro ``key`` once, or loop it until PF3 when the transport can poll."""
     frames = intro_frames(
         key, model, color=color, bgcolor=bgcolor, session=ctx, seed=1)
-    play_frames(transport, frames, fps=TARGET_FPS)
+    once = os.environ.get("DEMO_PLAY_ONCE") == "1"
+    poll = getattr(transport, "poll_input", None)
+    if once or not callable(poll):
+        play_frames(transport, frames, fps=TARGET_FPS)
+        return "once"
+    return _loop_frames(transport, frames, screen)
 
 
 def _show_effects(transport, ctx: SessionContext = None):
@@ -1253,12 +1340,6 @@ def run(transport, model=None, ctx: SessionContext = None):
                 # A session command, not a bundled-menu choice. The demo plays
                 # and this loop repaints the menu when it returns.
                 _show_effects(transport, ctx=ctx)
-                short_msg = None
-                continue
-            if option == "DEMO":
-                # A session command, like EFFECTS. The gallery plays on the
-                # addressable canvas and this loop repaints the menu after it.
-                _show_demo(transport, ctx=ctx)
                 short_msg = None
                 continue
             if option == "POPUP":

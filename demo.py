@@ -14,7 +14,11 @@ Alternate.
 
 The intros use the helpers in :mod:`effects` (box via the window frame and
 the split, bar, marquee, sprite, wipe, scroll, dissolve, page flip,
-attention, split view) plus Modify Field for the plasma.
+attention, split view). Plasma and the fire are one field whose data wraps
+the screen: Set Attribute paints a background on every cell, so a field
+start never leaves a dark column. Copper bars are that same fill. The sine
+scroller is coloured glyphs with no background, so the letters stay visible
+on a terminal that only has reverse video.
 """
 import random
 
@@ -37,25 +41,23 @@ from effects import (
 from screen import (
     Color,
     GraphicText,
-    ModifyField,
     Screen,
     Text,
 )
 
 # play_frames sleeps 1/TARGET_FPS between records. Ten a second keeps a
-# full-screen colour frame (a few kilobytes, less once plasma switches to
-# Modify Field) comfortable on an ordinary TN3270 link and smooth enough
-# for a 30 fps capture.
+# full-screen colour frame (a few kilobytes) comfortable on an ordinary
+# TN3270 link and smooth enough for a 30 fps capture.
 TARGET_FPS = 10
 
 # Default length of each looping intro, in frames. The finale uses a
 # shorter clip of each. Boot and the finale size themselves.
 _FRAMES = {
     "1": 40,
-    "2": 32,
+    "2": 36,
     "3": 36,
     "4": 56,
-    "5": 36,
+    "5": 32,
 }
 
 # (key, keyword, one-line title). Keys match panels/demo.dtl's choices.
@@ -246,6 +248,78 @@ def _label(text, color):
     return Text(0, 1, text, DisplayIntensity.HIGH, color=_hue(color, Color.WHITE))
 
 
+def _blank(rows, cols, *, color, fg=None, bg=None):
+    """One data cell per buffer position after the attribute at (0, 0)."""
+    n = rows * cols - 1
+    if color:
+        return [[" ", fg, bg] for _ in range(n)]
+    return [[" ", None, None] for _ in range(n)]
+
+
+def _put(cells, cols, row, col, char, fg=None, bg=None, clear_bg=False):
+    """Paint one data cell. Column 0 of row 0 is the field attribute.
+
+    ``clear_bg`` drops a background left by an earlier fill. A glyph with a
+    background is drawn in reverse video on a terminal that has no background
+    colour, which turns the letter into a solid block of that colour.
+    """
+    if row < 0 or col < 0 or (row == 0 and col == 0):
+        return
+    idx = row * cols + col - 1
+    if idx < 0 or idx >= len(cells):
+        return
+    cell = cells[idx]
+    cell[0] = char[:1] if char else " "
+    if fg is not None:
+        cell[1] = fg
+    if clear_bg:
+        cell[2] = None
+    elif bg is not None:
+        cell[2] = bg
+
+
+def _write(cells, cols, row, col, text, fg=None, bg=None, clear_bg=False):
+    for i, ch in enumerate(text):
+        _put(cells, cols, row, col + i, ch, fg, bg, clear_bg=clear_bg)
+
+
+def _paint(cells, *, color):
+    """One protected field covering every cell but the attribute at (0, 0).
+
+    The data wraps, so a later row's column 0 is a character, not another
+    field start. A colour render coalesces Set Attribute runs; a mono render
+    is the characters alone.
+    """
+    if not color:
+        return Text(0, 0, "".join(c[0] for c in cells),
+                    intensity=DisplayIntensity.HIGH)
+    runs = []
+    buf = []
+    cur = None
+
+    def flush():
+        if not buf:
+            return
+        text = "".join(buf)
+        fg, bg = cur
+        if bg is None:
+            runs.append((text, fg))
+        else:
+            runs.append((text, fg, None, bg))
+        buf.clear()
+
+    for ch, fg, bg in cells:
+        key = (fg, bg)
+        if cur is None:
+            cur = key
+        elif key != cur:
+            flush()
+            cur = key
+        buf.append(ch)
+    flush()
+    return Text.rich(0, 0, runs or [(" ", None)], intensity=DisplayIntensity.HIGH)
+
+
 def _emit(screen, items, *, erase, color, bgcolor, session):
     if erase:
         screen.items = list(items)
@@ -317,161 +391,133 @@ def _window(strip_row, start, width):
 
 
 def _copper_items(rows, cols, count, *, color, seed, **_kw):
-    """Rainbow bars on a sine, and a one-row sine scroller along the bottom."""
-    scroll_rows = 4 if rows >= 12 else 2
-    bar_top, bar_bot = 1, max(2, rows - scroll_rows)
+    """Thick rainbow bars on two sines, and a sine scroller with a sprite."""
+    scroll_rows = 4 if rows >= 16 else 2
+    bar_top = 1
+    bar_bot = max(bar_top + 1, rows - scroll_rows)
     scroll_top = rows - scroll_rows
     text = _COPPER_TEXT
-    # One character per data column. The attribute sits on column 0.
-    width = max(1, cols - 1)
+    rider = "<*>"
     frames = []
     for t in range(count):
-        items = [_label("COPPER", color)]
-        occupied = {}
-        phase = (seed % 16) / 16
+        cells = _blank(rows, cols, color=color, fg=Color.DEEP_BLUE, bg=Color.DEEP_BLUE)
+        phase = (seed % 16) / 16.0
+        span = max(1, bar_bot - bar_top - 1)
         for i, hue in enumerate(_RAINBOW):
-            if bar_bot - bar_top < 2:
-                break
-            span = bar_bot - bar_top - 1
-            y = bar_top + int(span * (0.5 + 0.5 * _sin(
-                t / count + phase + i / len(_RAINBOW))))
-            occupied[y] = hue
-        for y in range(bar_top, bar_bot):
-            hue = occupied.get(y)
-            if hue is None or not color:
-                ch = "#" if hue is not None else " "
-                items.append(Text(
-                    y, 0, ch * (cols - 1),
-                    DisplayIntensity.HIGH if hue is not None else DisplayIntensity.NORMAL))
-            else:
-                items.append(Text(
-                    y, 0, " " * (cols - 1), color=Color.TRUE_WHITE,
-                    background=hue, intensity=DisplayIntensity.HIGH))
-        hue = _RAINBOW[(t + seed) % len(_RAINBOW)]
-        lines = [[" "] * width for _ in range(scroll_rows)]
-        for i in range(width):
-            ch = text[(i + t) % len(text)]
-            amp = scroll_rows - 1
-            y = int(amp * (0.5 + 0.5 * _sin(i / 7.0 + t / count)))
-            lines[y][i] = ch
-        for y, line in enumerate(lines):
-            items.append(Text(
-                scroll_top + y, 0, "".join(line),
-                color=_hue(color, hue), intensity=DisplayIntensity.HIGH))
-        # A sprite rides the same sine. Its field attribute sits on ``rx``
-        # and the figure occupies the cells after it.
-        rider = "<*>"
-        rx = min(cols - 1 - len(rider), max(0, cols // 2))
-        ry = int((scroll_rows - 1) * (0.5 + 0.5 * _sin(0.25 + t / count)))
+            direction = 1 if i % 2 == 0 else -1
+            center = bar_top + int(span * (0.5 + 0.5 * _sin(
+                direction * t / count + phase + i / len(_RAINBOW))))
+            # A bright core with a coloured edge reads as a copper bar on
+            # both real background colour and the reverse-video fallback.
+            for dy, bg in ((-1, hue), (0, Color.TRUE_WHITE), (1, hue)):
+                y = center + dy
+                if not (bar_top <= y < bar_bot):
+                    continue
+                glyph = "#" if dy == 0 else "="
+                for x in range(0 if y else 1, cols):
+                    if color:
+                        _put(cells, cols, y, x, " ", Color.BLACK, bg)
+                    else:
+                        _put(cells, cols, y, x, glyph)
+        _write(cells, cols, 0, 1, "COPPER",
+               Color.WHITE if color else None, Color.DEEP_BLUE if color else None)
+        # The scroll band is the glass itself. A reverse-video fill there
+        # turns each letter into a dark cell on the blue field.
+        if color:
+            for y in range(scroll_top, rows):
+                for x in range(cols):
+                    _put(cells, cols, y, x, " ", clear_bg=True)
+        bright = (
+            Color.WHITE, Color.YELLOW, Color.PINK, Color.TURQUOISE,
+            Color.PALE_GREEN, Color.ORANGE, Color.PALE_TURQUOISE,
+        )
+        hue = bright[(t + seed) % len(bright)]
+        amp = scroll_rows - 1
+        for x in range(cols):
+            ch = text[(x + t) % len(text)]
+            y = scroll_top + int(amp * (0.5 + 0.5 * _sin(x / 6.0 + t / count)))
+            if y == 0 and x == 0:
+                continue
+            _put(cells, cols, y, x, ch, hue if color else None, clear_bg=True)
+        items = [_paint(cells, color=color)]
+        span_x = max(1, cols - 2 - len(rider))
+        rx = int(span_x * (0.5 + 0.5 * _sin(2 * t / count + 0.2)))
+        ry = scroll_top + int(amp * (0.5 + 0.5 * _sin(0.25 + t / count)))
         items.extend(sprite(
-            scroll_top + ry, rx, rider,
-            color=_hue(color, Color.YELLOW), intensity=DisplayIntensity.HIGH))
+            ry, rx, rider, color=_hue(color, Color.YELLOW),
+            intensity=DisplayIntensity.HIGH))
         frames.append(items)
     return frames
 
 
-def _plasma_bands(cols):
-    """``(attr_col, data_width)`` for a fixed grid. Five data cells compact to RA."""
-    bands = []
-    col = 0
-    while col + 5 < cols:
-        bands.append(col)
-        col += 6
-    return bands
-
-
 def _plasma_index(x, y, t, rows, cols):
+    """A smooth 0..len(palette)-1 index. Low frequencies keep long colour runs."""
     v = (
-        _sin(x * 0.07 + t)
-        + _sin(y * 0.09 + t * 1.3)
-        + _sin((x + y) * 0.05 + t * 0.7)
-        + _sin(((x - cols / 2) ** 2 + (y - rows / 2) ** 2) ** 0.5 * 0.04 - t)
+        _sin(x * 0.028 + t * 0.55)
+        + _sin(y * 0.041 + t * 0.37)
+        + _sin((x + y) * 0.016 + t * 0.22)
+        + _sin(((x - cols / 2) ** 2 + (y - rows / 2) ** 2) ** 0.5 * 0.022 - t * 0.45)
     )
-    # v is about -4..4. Quantize onto the palette.
     idx = int((v + 4.0) / 8.0 * (len(_PLASMA) - 1) + 0.5)
     return max(0, min(len(_PLASMA) - 1, idx))
 
 
 def _plasma_items(rows, cols, count, *, color, seed, **_kw):
-    """Full-screen plasma. Colour frames after the first are Modify Field only."""
-    bands = _plasma_bands(cols)
+    """Full-screen plasma. Every cell is a Set Attribute background, no gaps."""
     origin = (seed % 64) / 64.0
     frames = []
     for t in range(count):
         phase = origin + t / count
-        if not color:
-            items = [_label("PLASMA", color)] if t == 0 else []
-            for y in range(1, rows):
-                chars = []
-                for x in range(cols - 1):
-                    idx = _plasma_index(x, y, phase, rows, cols)
-                    chars.append(_FIRE_CHAR[idx % len(_FIRE_CHAR)])
-                items.append(Text(y, 0, "".join(chars)))
-            frames.append(items)
-            continue
-        if t == 0:
-            items = [_label("PLASMA", True)]
-            for y in range(1, rows):
-                for col in bands:
-                    idx = _plasma_index(col, y, phase, rows, cols)
-                    items.append(Text(
-                        y, col, " " * 5, color=Color.BLACK,
-                        background=_PLASMA[idx]))
-            frames.append(items)
-            continue
-        # Attribute-only. The cells painted on frame 0 keep their character.
-        items = []
-        for y in range(1, rows):
-            for col in bands:
-                idx = _plasma_index(col, y, phase, rows, cols)
-                items.append(ModifyField(
-                    y, col, color=Color.BLACK, background=_PLASMA[idx]))
-        frames.append(items)
+        # The same shift for every cell rotates the palette without breaking runs.
+        shift = (t + seed) % len(_PLASMA)
+        cells = _blank(rows, cols, color=color)
+        for pos in range(1, rows * cols):
+            y, x = divmod(pos, cols)
+            pi = (_plasma_index(x, y, phase, rows, cols) + shift) % len(_PLASMA)
+            if color:
+                _put(cells, cols, y, x, " ", Color.BLACK, _PLASMA[pi])
+            else:
+                _put(cells, cols, y, x, _FIRE_CHAR[pi % len(_FIRE_CHAR)])
+        # One shared background keeps the word a single run, and a light chip
+        # stays readable on both real background colour and reverse video.
+        _write(cells, cols, 0, 1, "PLASMA",
+               Color.BLACK if color else None,
+               Color.TRUE_WHITE if color else None)
+        frames.append([_paint(cells, color=color)])
     return frames
 
 
 def _star_items(rows, cols, count, *, color, seed, **_kw):
-    """A 3D starfield. Near stars are ``*``, far stars are ``.``."""
+    """A 3D starfield. Near stars are ``*`` with a short trail; far stars are ``.``."""
     rng = random.Random(seed)
-    n = max(24, min(110, (rows * cols) // 50))
-    stars = []
-    for _ in range(n):
-        stars.append([
-            rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(0.15, 1.0),
-        ])
+    n = max(64, min(220, (rows * cols) // 18))
+    stars = [
+        [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(0.12, 1.0)]
+        for _ in range(n)
+    ]
+    trails = (
+        (0.22, ".", Color.DEEP_BLUE),
+        (0.10, "+", Color.TURQUOISE),
+        (0.0, "*", Color.TRUE_WHITE),
+    )
     frames = []
-    for t in range(count):
-        cells = {}
+    for _t in range(count):
+        cells = _blank(rows, cols, color=color)
         for star in stars:
-            star[2] -= 0.045
+            star[2] -= 0.09
             if star[2] <= 0.08:
                 star[0] = rng.uniform(-1.0, 1.0)
                 star[1] = rng.uniform(-1.0, 1.0)
                 star[2] = 1.0
-            z = star[2]
-            sx = int(round(cols / 2 + star[0] / z * cols * 0.40))
-            sy = int(round(rows / 2 + star[1] / z * rows * 0.42))
-            if not (1 <= sx <= cols - 1 and 1 <= sy <= rows - 1):
-                continue
-            if z > 0.72:
-                ch, hue = ".", Color.DEEP_BLUE
-            elif z > 0.40:
-                ch, hue = "+", Color.TURQUOISE
-            else:
-                ch, hue = "*", Color.TRUE_WHITE
-            # The attribute needs the cell to the left. Skip a star that
-            # would land on another star's character.
-            if (sy, sx) in cells or (sy, sx - 1) in cells:
-                continue
-            cells[(sy, sx)] = (ch, hue)
-        items = [_label("STARFIELD", color)]
-        for y in range(1, rows):
-            items.append(Text(y, 0, " " * (cols - 1)))
-        for (sy, sx), (ch, hue) in sorted(cells.items()):
-            items.append(Text(
-                sy, sx - 1, ch, color=_hue(color, hue),
-                intensity=DisplayIntensity.HIGH if ch == "*" else DisplayIntensity.NORMAL))
-        frames.append(items)
+            for extra, ch, hue in trails:
+                z = star[2] + extra
+                if z <= 0.05:
+                    continue
+                sx = int(round(cols / 2 + star[0] / z * cols * 0.46))
+                sy = int(round(rows / 2 + star[1] / z * rows * 0.46))
+                _put(cells, cols, sy, sx, ch, hue if color else None)
+        _write(cells, cols, 0, 1, "STARFIELD", Color.WHITE if color else None)
+        frames.append([_paint(cells, color=color)])
     return frames
 
 
@@ -485,14 +531,22 @@ def _scroll_items(rows, cols, count, *, color, seed, **_kw):
     span = max(0, ceiling - 4)
     small = marquee(
         marquee_row, 1, max(1, cols - 3), _SCROLL_TEXT, steps=count,
-        color=_hue(color, Color.TURQUOISE))
+        color=_hue(color, Color.TRUE_WHITE),
+        background=_hue(color, Color.BLUE))
     phase = (seed % 8) / 8
     frames = []
     for t in range(count):
         base = int(span * (0.5 + 0.5 * _sin(t / count + phase)))
         if base + 3 >= ceiling:
             base = max(0, ceiling - 4)
-        items = [Text(r, 0, " " * (cols - 1)) for r in range(ceiling)]
+        items = []
+        for r in range(ceiling):
+            if color:
+                items.append(Text(
+                    r, 0, " " * (cols - 1), color=Color.DEEP_BLUE,
+                    background=Color.DEEP_BLUE, intensity=DisplayIntensity.HIGH))
+            else:
+                items.append(Text(r, 0, " " * (cols - 1)))
         hue = _RAINBOW[(t // 2 + seed) % len(_RAINBOW)]
         for i in range(4):
             items.append(GraphicText(
@@ -514,39 +568,27 @@ def _scroll_items(rows, cols, count, *, color, seed, **_kw):
 
 def _fire_items(rows, cols, count, *, color, seed, **_kw):
     """Classic fire. Heat rises from the bottom row and cools as it climbs."""
-    width = max(1, cols - 1)
-    height = max(2, rows - 1)
     rng = random.Random(seed)
-    heat = [[0] * width for _ in range(height)]
+    heat = [[0] * cols for _ in range(rows)]
     frames = []
     for _t in range(count):
-        for x in range(width):
-            heat[-1][x] = 8 if rng.random() > 0.12 else rng.randrange(5, 9)
-        for y in range(height - 2, -1, -1):
-            for x in range(width):
-                src = min(width - 1, max(0, x + rng.choice((-1, 0, 0, 1))))
-                heat[y][x] = max(0, heat[y + 1][src] - rng.choice((0, 0, 1, 1, 2)))
-        items = [_label("FIRE", color)]
-        for y in range(height):
-            if not color:
-                items.append(Text(
-                    y + 1, 0, "".join(_FIRE_CHAR[min(8, v)] for v in heat[y])))
-                continue
-            # One field per row. SA runs carry each band's background, so a
-            # colour change does not spend a cell on another field attribute.
-            runs = []
-            run_v = heat[y][0]
-            run_len = 1
-            for x in range(1, width):
-                if heat[y][x] == run_v:
-                    run_len += 1
-                    continue
-                runs.append((" " * run_len, Color.BLACK, None, _FIRE[min(8, run_v)]))
-                run_v = heat[y][x]
-                run_len = 1
-            runs.append((" " * run_len, Color.BLACK, None, _FIRE[min(8, run_v)]))
-            items.append(Text.rich(y + 1, 0, runs))
-        frames.append(items)
+        for x in range(cols):
+            heat[-1][x] = 8 if rng.random() > 0.15 else rng.randrange(4, 9)
+        for y in range(rows - 2, -1, -1):
+            for x in range(cols):
+                src = min(cols - 1, max(0, x + rng.choice((-1, 0, 0, 1))))
+                heat[y][x] = max(0, heat[y + 1][src] - rng.choice((0, 0, 1, 1)))
+        cells = _blank(rows, cols, color=color)
+        for y in range(rows):
+            for x in range(cols):
+                v = min(8, heat[y][x])
+                if color:
+                    _put(cells, cols, y, x, " ", Color.BLACK, _FIRE[v])
+                else:
+                    _put(cells, cols, y, x, _FIRE_CHAR[v])
+        _write(cells, cols, 0, 1, "FIRE",
+               Color.YELLOW if color else None, clear_bg=True)
+        frames.append([_paint(cells, color=color)])
     return frames
 
 
@@ -607,6 +649,9 @@ def _boot(rows, cols, alt, model, *, color, bgcolor, session, seed):
         frames.extend(attention_frames(
             greet, title, alarm=True, color=color, session=session,
             bgcolor=bgcolor, partial=True, pulse=bool(color), steps=2))
+    # Hold the card so a loop (and a recording) can actually be read.
+    if frames:
+        frames.extend(_hold(frames[-1], 12))
     return frames
 
 
@@ -666,14 +711,14 @@ def _finale(rows, cols, alt, model, *, color, bgcolor, session, seed):
         "THE 3270 DEMOSCENE", DisplayIntensity.HIGH,
         color=_hue(color, Color.TURQUOISE)))
     frames = _hold(page_flip(
-        banner, model, color=color, session=session, bgcolor=bgcolor), 8)
+        banner, model, color=color, session=session, bgcolor=bgcolor), 6)
 
     clips = (
-        ("wipe", _copper_items, 16),
-        ("dissolve", _plasma_items, 14),
-        ("scroll", _star_items, 14),
-        ("wipe", _scroll_items, 16),
-        ("dissolve", _fire_items, 14),
+        ("wipe", _copper_items, 18),
+        ("dissolve", _plasma_items, 16),
+        ("scroll", _star_items, 16),
+        ("wipe", _scroll_items, 18),
+        ("dissolve", _fire_items, 16),
     )
     src = Screen(width=cols, depth=rows, alternate=alt)
     for kind, builder, n in clips:

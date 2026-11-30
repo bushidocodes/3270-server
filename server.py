@@ -968,6 +968,97 @@ _decode_buffer_addr = decode_buffer_addr
 _parse_3270_reply = parse_3270_reply
 
 
+def _take_telnet_record(buf):
+    """Pop one IAC-EOR payload from ``buf``, or None if it is still incomplete.
+
+    An empty payload (``b""``) is a finished empty record. Telnet option
+    triplets and standalone commands inside the record are skipped, matching
+    :func:`read_record`. The bytes stay put until the EOR arrives.
+    """
+    will, wont, do, dont = 251, 252, 253, 254
+    out = bytearray()
+    i = 0
+    while i < len(buf):
+        b = buf[i]
+        if b != IAC:
+            out.append(b)
+            i += 1
+            continue
+        if i + 1 >= len(buf):
+            return None
+        c = buf[i + 1]
+        if c == EOR:
+            del buf[:i + 2]
+            return bytes(out)
+        if c == IAC:
+            out.append(IAC)
+            i += 2
+            continue
+        if c in (will, wont, do, dont):
+            if i + 2 >= len(buf):
+                return None
+            i += 3
+            continue
+        i += 2
+    return None
+
+
+def _poll_tn3270e(stream):
+    """One non-blocking TN3270E event, shaped like :meth:`SocketTransport.poll_input`."""
+    old = stream._sock.gettimeout()
+    stream.settimeout(0)
+    try:
+        while True:
+            try:
+                ev = stream.next_event()
+            except (BlockingIOError, TimeoutError, socket.timeout, ssl.SSLWantReadError):
+                return ("quiet",)
+            if ev is None:
+                return ("eof",)
+            if ev[0] != "record":
+                # SYSREQ/ATTN. Put it back so a later read_input runs the
+                # host-session handler. Do not block in here.
+                stream._pushed.insert(0, ev)
+                return ("defer",)
+            if not ev[2]:
+                return ("eof",)
+            aid, fields, cursor, _attrs = _parse_3270_reply(ev[2])
+            return ("input", aid, fields, cursor)
+    finally:
+        stream.settimeout(old)
+
+
+def _poll_plain(transport, sock):
+    """Non-blocking read of one plain (non-TN3270E) 3270 record."""
+    buf = getattr(transport, "_poll_buf", None)
+    if buf is None:
+        buf = transport._poll_buf = bytearray()
+    old = sock.gettimeout()
+    sock.settimeout(0)
+    try:
+        while True:
+            rec = _take_telnet_record(buf)
+            if rec is not None:
+                if not rec:
+                    return ("eof",)
+                aid, fields, cursor, _attrs = _parse_3270_reply(rec)
+                return ("input", aid, fields, cursor)
+            if len(buf) > MAX_BUFFER_SIZE:
+                logger.warning(
+                    "WARNING: client buffer exceeded %s bytes; closing connection",
+                    MAX_BUFFER_SIZE)
+                return ("eof",)
+            try:
+                chunk = sock.recv(1024)
+            except (BlockingIOError, TimeoutError, socket.timeout, ssl.SSLWantReadError):
+                return ("quiet",)
+            if not chunk:
+                return ("eof",)
+            buf.extend(chunk)
+    finally:
+        sock.settimeout(old)
+
+
 def read_client_input(client_socket):
     """Read the next AID reply from the client, transparently handling the
     TN3270E SYSREQ and ATTN keys along the way.
@@ -1400,6 +1491,20 @@ class SocketTransport:
         consumed along the way; a SYSREQ-session LOGOFF raises
         :class:`_SessionLogoff`, unwinding the whole application."""
         return read_client_input(self.client_socket)
+
+    def poll_input(self):
+        """Non-blocking cousin of :meth:`read_input`, for the demoscene loop.
+
+        ``("quiet",)`` when the socket has nothing waiting. ``("input", aid,
+        fields, cursor)`` when an AID is already buffered. ``("eof",)`` on
+        disconnect. ``("defer",)`` when a TN3270E SYSREQ/ATTN is waiting: it
+        stays queued, and the next :meth:`read_input` handles it. Nothing
+        here blocks, and nothing is started in another thread.
+        """
+        sock = self.client_socket
+        if isinstance(sock, TN3270EStream):
+            return _poll_tn3270e(sock)
+        return _poll_plain(self, sock)
 
 
 # ── application re-exports (#351) ────────────────────────────────────────────
