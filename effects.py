@@ -26,6 +26,11 @@ Write over the screen already up (#410).
 reverse highlight. On a colour terminal it can append a two- or three-frame
 Modify Field pulse that changes the highlight and colour and does not rewrite
 the text (#412). With the pulse off, the alarm record stands alone.
+
+``split_view`` draws two of those boxes in the one implicit partition and
+returns each pane's inner rectangle (#413). ``render_pane`` is a partial
+Write of one pane, so the other pane's cells stay as they are. The path
+does not emit Create, Activate, or Destroy Partition.
 """
 import dataclasses
 import logging
@@ -642,3 +647,127 @@ def attention_frames(screen, item, *, alarm=True, highlight=Highlight.BLINK,
             [item], highlight=hl, color=fg, keyboard_restore=False,
             sound_alarm=False, session=session, bgcolor=bgcolor))
     return frames
+
+
+@dataclasses.dataclass(frozen=True)
+class Pane:
+    """One GE-framed region of a fake split (#413).
+
+    ``row``, ``col``, ``width``, and ``height`` are the box, in the same
+    units as :func:`box`. ``inner`` is ``(row, col, rows, cols)``: the cells
+    inside the border, where a partial Write may paint. ``frame`` is the
+    Graphic Escape items that draw the box.
+    """
+
+    row: int
+    col: int
+    width: int
+    height: int
+    inner: tuple
+    frame: tuple
+
+
+def _pane(row, col, width, height, kw):
+    return Pane(
+        row, col, width, height,
+        (row + 1, col + 2, height - 2, width - 3),
+        tuple(box(row, col, width, height, **kw)),
+    )
+
+
+def split_view(row, col, width, height, *, axis="vertical", gap=1, **kw):
+    """Two GE boxes in the one implicit partition.
+
+    Returns ``(first, second)``: side by side when ``axis`` is ``"vertical"``
+    (the default), stacked when it is ``"horizontal"``. ``width`` and
+    ``height`` are the outer rectangle in the same units as :func:`box`.
+    ``gap`` is the blank cells between the boxes. Each box is :func:`box`
+    (Graphic Escape corners and rules, the same path as a GRPBOX). ``kw`` is
+    passed through to those items (colour, role, …).
+
+    The right-hand or lower pane gets the extra row or column when the count
+    is odd. Each interior is at least one row and two columns, so a field
+    attribute and one character fit. The interiors are empty: fill one with
+    :func:`pane_text` and send it with :func:`render_pane`. That Write
+    addresses only that pane. Nothing on this path emits Create, Activate,
+    or Destroy Partition — x3270 cannot show those as a split (#307).
+    """
+    if axis not in ("vertical", "horizontal"):
+        raise ValueError("axis must be 'vertical' or 'horizontal'")
+    if gap < 0:
+        raise ValueError("split gap must be >= 0")
+    if axis == "vertical":
+        # The second attribute column sits in the outer glyph span, hence
+        # the extra ``- 1``. A box of width 5 has one content character.
+        usable = width - gap - 1
+        if height < 3 or usable < 10:
+            raise ValueError("split view is too small for two panes")
+        first = usable // 2
+        specs = (
+            (row, col, first, height),
+            (row, col + first + gap + 1, usable - first, height),
+        )
+    else:
+        usable = height - gap
+        if width < 5 or usable < 6:
+            raise ValueError("split view is too small for two panes")
+        first = usable // 2
+        specs = (
+            (row, col, width, first),
+            (row + first + gap, col, width, usable - first),
+        )
+    return tuple(_pane(*spec, kw) for spec in specs)
+
+
+def pane_text(pane, lines, **kw):
+    """Protected lines that fill ``pane``'s interior, one field per row.
+
+    ``lines`` is a string or a sequence of strings. The field attribute sits
+    on the first inner column. Each line is padded or truncated to the
+    remaining columns, so a later :func:`render_pane` of those rows replaces
+    the previous characters instead of leaving a tail. Lines past the
+    interior are dropped. ``kw`` is passed to each :class:`Text`.
+    """
+    if isinstance(lines, str):
+        lines = lines.splitlines() or [""]
+    irow, icol, irows, icols = pane.inner
+    if irows < 1 or icols < 2:
+        raise ValueError("pane interior has no room for text")
+    width = icols - 1
+    items = []
+    for i, line in enumerate(lines):
+        if i >= irows:
+            break
+        text = str(line)
+        if len(text) > width:
+            text = text[:width]
+        else:
+            text = text.ljust(width)
+        items.append(Text(irow + i, icol, text, **kw))
+    return items
+
+
+def _pane_holds(pane, item):
+    """True when ``item``'s attribute and data stay inside the interior."""
+    span = _span(item)
+    if span is None:
+        return False
+    row, first, last = span
+    irow, icol, irows, icols = pane.inner
+    return (irow <= row < irow + irows
+            and icol <= first and last < icol + icols)
+
+
+def render_pane(screen, pane, items, **kw):
+    """A plain Write of ``items``, every one inside ``pane``.
+
+    An item that would paint outside the inner rectangle is rejected, which
+    keeps the other pane out of the record. The record is
+    :meth:`screen.Screen.render_partial`: no erase, and no partition
+    structured field. ``kw`` is passed through (``color``, ``session``,
+    ``keyboard_restore``, …).
+    """
+    items = list(items)
+    if any(not _pane_holds(pane, item) for item in items):
+        raise ValueError("item falls outside the pane")
+    return screen.render_partial(items, **kw)
