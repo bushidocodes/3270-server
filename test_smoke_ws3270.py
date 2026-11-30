@@ -1787,3 +1787,112 @@ def test_s3270_oversize_fit_panel_keeps_the_type_string_canvas():
     assert "ROW30" not in out and "ROW55" not in out
     assert "EraseWriteAlternate" not in trace
     assert "< EraseWrite(reset,restore,resetMDT)" in trace, trace[-2000:]
+
+
+def _serve_two_records(first, second):
+    """Negotiate one client, send ``first``, then ``second`` after one AID.
+
+    No login and no timed frames. The socket stays open until the client
+    quits. Returns ``(port, thread, errors)``.
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    errors = []
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            model, _ = server.tn3270_negotiate(conn)
+            sock = conn
+            if model.tn3270e:
+                sock = server.TN3270EStream(
+                    conn, responses=model.tn3270e_responses,
+                    sysreq=model.tn3270e_sysreq,
+                    bind_image=model.tn3270e_bind_image,
+                    contention=model.tn3270e_contention)
+                if model.tn3270e_bind_image:
+                    sock.send_bind()
+            transport = server.SocketTransport(sock)
+            transport.send(first)
+            if server.read_client_input(sock) is None:
+                errors.append(RuntimeError("client disconnected before the pane update"))
+                return
+            transport.send(second)
+            sock.settimeout(15)
+            try:
+                while sock.recv(4096):
+                    pass
+            except OSError:
+                pass
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            srv.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return port, thread, errors
+
+
+def test_s3270_split_view_updates_one_pane_and_leaves_the_other():
+    """Two GE panes, then a partial Write that changes only the left one.
+
+    The first screen shows ALPHA, LIST, and DETAIL inside the boxes. Enter
+    is answered by one Write of the left pane's first line. BETA replaces
+    ALPHA; LIST and DETAIL stay, which is the other pane (and the rest of
+    the left pane) not being redrawn. The trace is Erase/Write then Write,
+    with Graphic Escape and no Create/Activate/Destroy Partition. One basic
+    connection, no login and no frame delay. Skipped when no emulator is
+    installed.
+    """
+    _require_emulator()
+    from effects import pane_text, render_pane, split_view
+    from screen import Field, Screen
+
+    # A field below the panes lets s3270's initial Wait(InputField) finish.
+    # The partial Write does not address it, so it stays on the glass.
+    screen = Screen()
+    left, right = split_view(1, 1, 70, 10, gap=1)
+    screen.items.extend(left.frame)
+    screen.items.extend(right.frame)
+    screen.items.extend(pane_text(left, ["ALPHA", "LIST"]))
+    screen.items.extend(pane_text(right, ["DETAIL"]))
+    screen.add(Field(22, 2, 4, default="OK", cursor=True))
+    port, thread, errors = _serve_two_records(
+        screen.render(),
+        render_pane(screen, left, pane_text(left, ["BETA"])),
+    )
+    out, trace = _drive_traced(port, [
+        "Wait(5,InputField)",
+        "Ascii()",
+        "Enter()",
+        "Wait(3,Unlock)",
+        "Ascii()",
+        "Quit()",
+    ], basic=True)
+    thread.join(5)
+    assert not errors, errors
+    assert "error" not in [ln.strip() for ln in out.splitlines()], out[-2000:]
+    assert "Data stream error" not in trace
+
+    results = _action_results(out)
+    screens = [text for text, _status, outcome in results if text]
+    assert len(screens) >= 2, out[-2000:]
+    before, after = screens[0], screens[-1]
+    assert "ALPHA" in before and "LIST" in before and "DETAIL" in before, before
+    assert "BETA" in after and "ALPHA" not in after, after
+    assert "LIST" in after and "DETAIL" in after, after
+    assert ("─" in before) or ("-" * 8 in before) or ("┌" in before), before
+    assert ("─" in after) or ("-" * 8 in after) or ("┌" in after), after
+
+    erase = trace.find("< EraseWrite(reset,restore,resetMDT)")
+    write = trace.find("< Write(reset,restore)", erase + 1 if erase != -1 else 0)
+    assert erase != -1 and write != -1 and erase < write, trace[-2500:]
+    assert "GraphicEscape" in trace
+    assert "CreatePartition" not in trace
+    assert "ActivatePartition" not in trace
+    assert "DestroyPartition" not in trace
+    assert "WriteStructuredField" not in trace
