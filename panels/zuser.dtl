@@ -1,8 +1,10 @@
 <!DOCTYPE DM SYSTEM>
-<!-- ISPF z/OS User Applications (a selection sub-menu). Each leaf reports back via &SELMSG
-     (not yet implemented). Driven by server._show_submenu; PF3 returns. Auto-flow
-     (ISPDTLC-idiomatic): <selfld type=menu>, auto-numbered, no row/col or grid;
-     the keyword+description are folded into the padded choice text. -->
+<!-- ISPF z/OS User Applications (a selection sub-menu). Option 5 opens the
+     demoscene gallery (panels/demo.dtl); the other leaves report via &SELMSG.
+     Driven by server._show_submenu; PF3 returns to the Primary Option Menu.
+     Auto-flow (ISPDTLC-idiomatic): <selfld type=menu>, auto-numbered, no
+     row/col or grid; the keyword+description are folded into the padded
+     choice text. -->
 <panel name="zuser" help="ispfhelp" cursor="ZCMD">z/OS User Applications
   <cmdarea>Option ===></cmdarea>
 
@@ -11,6 +13,7 @@
     <choice>TSO/E            Time Sharing Option / Extensions</choice>
     <choice>Utilities        Programmer's workbench utilities</choice>
     <choice>REXX/CLIST       Run a REXX exec or CLIST</choice>
+    <choice>Demoscene        Demoscene art gallery</choice>
   </selfld>
 
   <info><hp>&SELMSG</hp></info>
@@ -21,4 +24,11 @@
     <keyi key="PF3" cmd="EXIT">Return</keyi>
     <keyi key="PF15" cmd="EXIT">Return</keyi>
   </keyl>
+
+  <!-- )PROC: option 5 opens the gallery. The other choices report via &SELMSG. -->
+  <source type="proc">
+    &ZSEL = TRANS( TRUNC(&ZCMD,'.')
+        5,'PGM(demo)'
+        *,'?' )
+  </source>
 </panel>

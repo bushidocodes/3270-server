@@ -1951,7 +1951,7 @@ def test_settings_panel_has_action_bar():
 
 @pytest.mark.parametrize("name,n_choices", [
     ("foreground", 6), ("batch", 5), ("ibmprod", 5),
-    ("sclm", 5), ("zsystem", 5), ("zuser", 4),
+    ("sclm", 5), ("zsystem", 5), ("zuser", 5),
 ])
 def test_remaining_option_submenus_load(name, n_choices):
     # Options 4/5/9/10/12/13 open nested selection sub-menus: each has its own

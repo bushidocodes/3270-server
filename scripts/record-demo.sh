@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Record the DEMO gallery to an MP4 that can be posted on X.
+# Record the demoscene gallery to an MP4 that can be posted on X.
 #
-# Starts this repo's TN3270 server and a real x3270 (model 5, so the
-# 27x132 alternate canvas is on screen) under Xvfb, drives every intro and the
-# finale, and captures the desktop with ffmpeg. A title card opens the
-# file and a card with the repository URL closes it.
+# Starts this repo's TN3270 server and a real x3270 under Xvfb, opens the
+# gallery from the Primary Option Menu (option 13, then option 5), and
+# captures each intro while it loops. PF3 after a fixed time advances to
+# the next intro. The grab is cropped to the 80x24 character cells (no
+# title bar, menu, or OIA) and scaled to 1920x1080. Login, the gallery
+# menu, and the gaps between intros are trimmed out, so the video cuts
+# from intro to intro. A short title card opens it and a card with the
+# repository URL closes it.
 #
 #   scripts/record-demo.sh [output.mp4]
 #
-# Requires Xvfb, x3270, ffmpeg, and ffprobe. xdotool and xsetroot are
-# used when they are installed (to center the window and paint the
-# desktop). CI does not run this script. The MP4 is not part of the repo.
+# Requires Xvfb, x3270, ffmpeg, and ffprobe. xdotool places the window at
+# the origin so the crop below lines up. CI does not run this script. The
+# MP4 is not part of the repo.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -86,52 +90,52 @@ if ! kill -0 "$SERVER_PID" 2>/dev/null; then
   exit 1
 fi
 
-# Model 5 is the 27x132 alternate canvas. 3270gt24 is a large cell that
-# still fits that window inside a 1920x1080 grab (a model-4 window at this
-# size is taller than the frame). x3270 4.1 has no background-colour
-# toggle; a newer build can be given -set qrBgColor and the gallery fills
-# instead of reversing.
+# Model 2 with the 18x32 cell is the 3270 window closest to 16:9 (1440x768).
+# +sb drops the scrollbar. The crop below was measured on x3270 4.1 with
+# this font: the character cells start 6px in and 41px down from a window
+# parked at the origin (menu bar and frame above, OIA below).
 x3270 \
-  -model 3279-5-E \
+  -model 3279-2-E \
   -once \
+  +sb \
+  -scheme bright \
   -scriptport "127.0.0.1:${SCRIPT_PORT}" \
-  -efont 3270gt24 \
+  -efont 3270gt32 \
   "127.0.0.1:${PORT}" >"$WORKDIR/x3270.log" 2>&1 &
 X3270_PID=$!
 
-# Center the emulator window. xdotool also sees x3270's pop-ups, which are
-# small, so keep the largest window that belongs to this session.
 sleep 0.6
-if command -v xdotool >/dev/null 2>&1; then
-  WID=""
-  for _ in $(seq 1 40); do
-    BEST=""
-    BEST_AREA=0
-    BEST_W=0
-    BEST_H=0
-    for id in $(xdotool search --name "x3270-5" 2>/dev/null || true); do
-      eval "$(xdotool getwindowgeometry --shell "$id")"
-      area=$((WIDTH * HEIGHT))
-      if (( area > BEST_AREA )); then
-        BEST=$id
-        BEST_AREA=$area
-        BEST_W=$WIDTH
-        BEST_H=$HEIGHT
-      fi
-    done
-    if [[ -n "$BEST" && "$BEST_W" -ge 600 ]]; then
-      xdotool windowmove "$BEST" \
-        $(( (1920 - BEST_W) / 2 )) $(( (1080 - BEST_H) / 2 )) || true
-      WID=$BEST
-      break
+if ! command -v xdotool >/dev/null 2>&1; then
+  echo "record-demo: xdotool is required to place the window for the crop" >&2
+  exit 1
+fi
+WID=""
+for _ in $(seq 1 40); do
+  BEST=""
+  BEST_AREA=0
+  BEST_W=0
+  BEST_H=0
+  for id in $(xdotool search --name "x3270" 2>/dev/null || true); do
+    eval "$(xdotool getwindowgeometry --shell "$id")"
+    area=$((WIDTH * HEIGHT))
+    if (( area > BEST_AREA )); then
+      BEST=$id
+      BEST_AREA=$area
+      BEST_W=$WIDTH
+      BEST_H=$HEIGHT
     fi
-    sleep 0.1
   done
-  if [[ -z "$WID" ]]; then
-    echo "record-demo: x3270 window did not appear" >&2
-    cat "$WORKDIR/x3270.log" >&2 || true
-    exit 1
+  if [[ -n "$BEST" && "$BEST_W" -ge 600 ]]; then
+    xdotool windowmove "$BEST" 0 0 || true
+    WID=$BEST
+    break
   fi
+  sleep 0.1
+done
+if [[ -z "$WID" ]]; then
+  echo "record-demo: x3270 window did not appear" >&2
+  cat "$WORKDIR/x3270.log" >&2 || true
+  exit 1
 fi
 
 FONT=""
@@ -163,22 +167,28 @@ drawtext=fontfile=${FONT}:textfile=${WORKDIR}/card-sub.txt:fontsize=34:fontcolor
     "$dest"
 }
 
-card "$WORKDIR/title.mp4" "3270 DEMOSCENE" "copper   plasma   starfield   fire" 4
-card "$WORKDIR/end.mp4" "GREETINGS FROM THE 3270" "https://github.com/bushidocodes/3270-server" 5
+# Short enough that the copper bars are on screen inside the first 3 seconds.
+card "$WORKDIR/title.mp4" "3270 DEMOSCENE" "copper   plasma   starfield   fire" 1.8
+card "$WORKDIR/end.mp4" "GREETINGS FROM THE 3270" "https://github.com/bushidocodes/3270-server" 3.5
 
+# 1440x768 cells scaled to fill 1920x1080. The cell grid is 1.875:1 and
+# 16:9 is 1.778:1, so the scale is a few percent taller than it is wide.
+EPOCH=$(python3 -c 'import time; print(f"{time.time():.6f}")')
 ffmpeg -y -loglevel error \
   -f x11grab -video_size 1920x1080 -framerate 30 -draw_mouse 0 -i "$DISPLAY" \
-  -c:v libx264 -pix_fmt yuv420p -r 30 -preset medium -crf 20 -movflags +faststart \
+  -vf "crop=1440:768:6:41,scale=1920:1080:flags=lanczos" \
+  -c:v libx264 -pix_fmt yuv420p -r 30 -preset ultrafast -crf 18 -movflags +faststart \
   "$WORKDIR/capture.mp4" &
 FFMPEG_PID=$!
-sleep 0.4
 
-python3 - "$SCRIPT_PORT" <<'PY'
+python3 - "$SCRIPT_PORT" "$EPOCH" "$WORKDIR/segments.txt" <<'PY'
 import socket
 import sys
 import time
 
 port = int(sys.argv[1])
+epoch = float(sys.argv[2])
+segment_path = sys.argv[3]
 sock = None
 last = None
 for _ in range(50):
@@ -221,8 +231,20 @@ def call(action, timeout):
             sys.exit(f"record-demo: script connection closed during '{action}'")
         buf += chunk
 
-def pause(seconds):
-    call(f"Wait({seconds},Seconds)", seconds + 5)
+def stamp():
+    return time.time() - epoch
+
+# Seconds of each intro kept in the video. Each one loops, so PF3 is what
+# advances the gallery; these are just how long the shot holds.
+WATCH = (
+    ("1", 8.0),
+    ("2", 8.0),
+    ("3", 7.0),
+    ("4", 9.0),
+    ("5", 7.0),
+    ("6", 8.0),
+    ("7", 16.0),
+)
 
 call("Wait(20,InputField)", 25)
 call("String(IBMUSER)", 10)
@@ -230,30 +252,37 @@ call("Tab()", 10)
 call("String(SYS1)", 10)
 call("Enter()", 10)
 call("Wait(15,InputField)", 20)
-pause(1.0)
-call("String(DEMO)", 10)
-call("Enter()", 10)
+# Primary Option Menu -> z/OS User Applications -> the gallery.
+call("String(13)", 10)
+call("Enter()", 15)
 call("Wait(10,InputField)", 15)
-pause(2.0)
-for option in ("1", "2", "3", "4", "5", "6", "7"):
+call("String(5)", 10)
+call("Enter()", 15)
+call("Wait(10,InputField)", 15)
+
+segments = []
+for option, seconds in WATCH:
     call(f"String({option})", 10)
-    # aidWait holds Enter until the keyboard unlocks, so this has to outlast
-    # the longest intro (the finale, about 11s at 10 fps) with room to spare.
-    call("Enter()", 45)
-    call("Wait(30,Unlock)", 40)
-    pause(1.4)
+    # The intro restores the keyboard on every frame, so Enter returns as
+    # soon as the first frame is up rather than at the end of a cycle.
+    call("Enter()", 20)
+    start = stamp()
+    call(f"Wait({seconds},Seconds)", seconds + 5)
+    end = stamp()
+    segments.append((start, end))
+    print(f"segment {option} {start:.3f} {end:.3f}", flush=True)
     call("PF(3)", 10)
     call("Wait(10,InputField)", 15)
-    pause(0.7)
-call("PF(3)", 10)
-call("Wait(10,InputField)", 15)
-pause(1.2)
+
+with open(segment_path, "w", encoding="utf-8") as fh:
+    for start, end in segments:
+        fh.write(f"{start:.3f} {end:.3f}\n")
+
 call("Quit()", 10)
 sock.close()
 PY
 
-# Let the last frame sit in the grab for a moment, then close the file.
-sleep 0.6
+sleep 0.4
 kill -INT "$FFMPEG_PID" 2>/dev/null || true
 wait "$FFMPEG_PID" || true
 FFMPEG_PID=""
@@ -263,12 +292,28 @@ if [[ ! -s "$WORKDIR/capture.mp4" ]]; then
   cat "$WORKDIR/x3270.log" >&2 || true
   exit 1
 fi
+if [[ ! -s "$WORKDIR/segments.txt" ]]; then
+  echo "record-demo: no intro segments were marked" >&2
+  exit 1
+fi
 
-{
-  printf "file '%s'\n" "$WORKDIR/title.mp4"
-  printf "file '%s'\n" "$WORKDIR/capture.mp4"
-  printf "file '%s'\n" "$WORKDIR/end.mp4"
-} >"$WORKDIR/list.txt"
+# Re-encode each kept range so the cuts land on the marks, then join them
+# with the cards. -ss/-to after -i trims on frames rather than keyframes.
+: >"$WORKDIR/list.txt"
+printf "file '%s'\n" "$WORKDIR/title.mp4" >>"$WORKDIR/list.txt"
+i=0
+while read -r start end; do
+  i=$((i + 1))
+  seg=$(printf "%s/seg%02d.mp4" "$WORKDIR" "$i")
+  # Duration, not an absolute -to: -to after -i is rejected once -ss is past
+  # the start. stdin is /dev/null so ffmpeg does not eat the segment list.
+  dur=$(awk -v s="$start" -v e="$end" 'BEGIN { printf "%.3f", e - s }')
+  ffmpeg -y -loglevel error -i "$WORKDIR/capture.mp4" -ss "$start" -t "$dur" \
+    -c:v libx264 -pix_fmt yuv420p -r 30 -preset medium -crf 20 -movflags +faststart \
+    "$seg" </dev/null
+  printf "file '%s'\n" "$seg" >>"$WORKDIR/list.txt"
+done <"$WORKDIR/segments.txt"
+printf "file '%s'\n" "$WORKDIR/end.mp4" >>"$WORKDIR/list.txt"
 
 mkdir -p "$(dirname "$OUT")"
 ffmpeg -y -loglevel error -f concat -safe 0 -i "$WORKDIR/list.txt" \
